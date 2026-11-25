@@ -420,10 +420,12 @@ function Comms:OnMessageReceived(msg, sender)
             updatedAt = tonumber(isNewFormat and parts[15] or parts[14]) or tonumber(parts[9]) or 0,
             rawSender = (#parts >= 16) and UnescapeStr(parts[16]) or UnescapeStr(parts[4]),
             attributedTo = (#parts >= 17) and UnescapeStr(parts[17]) or UnescapeStr(parts[4]),
-            isManual = (UnescapeStr(parts[11]) == "MANUAL_GOLD" or UnescapeStr(parts[11]) == "MANUAL")
+            isManual = (UnescapeStr(parts[11]):sub(1, 6) == "MANUAL")
         }
         local existing = VM.db.ledger[tx.id]
-        if existing and existing.unitPriceAtTime and existing.unitPriceAtTime > 0 then
+        local isGoldTx = (tx.itemID == 0 or tx.itemLink == "GOLD")
+        -- Keep the locally locked historical item price, but let gold amount edits sync through.
+        if not isGoldTx and existing and existing.unitPriceAtTime and existing.unitPriceAtTime > 0 then
             tx.unitPriceAtTime = existing.unitPriceAtTime
         end
         if not fromOfficer and (existing or (tx.source ~= "BANK_LOG" and tx.source ~= "BANK_MONEY_LOG")) then return end

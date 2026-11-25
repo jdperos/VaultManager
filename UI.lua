@@ -1781,6 +1781,10 @@ function UI:RefreshLedger()
             row.deleteBtn:SetPoint("RIGHT", -8, 0)
             row.deleteBtn:Hide()
 
+            row.editBtn = CreateModernButton(row, 40, 20, "Edit", THEME.accent)
+            row.editBtn:SetPoint("RIGHT", row.deleteBtn, "LEFT", -4, 0)
+            row.editBtn:Hide()
+
             panel.scroll.rows[rowIdx] = row
         end
         row:Show()
@@ -1809,6 +1813,7 @@ function UI:RefreshLedger()
 
         header.actionBtn:Hide()
         header.deleteBtn:Hide()
+        header.editBtn:Hide()
         header.text:SetPoint("LEFT", 34, 0)
 
         local goldSubNote = (grp.totalGoldIn and grp.totalGoldIn > 0)
@@ -1853,6 +1858,10 @@ function UI:RefreshLedger()
                 sub.text:SetPoint("LEFT", 40, 0)
                 sub.actionBtn:Hide()
                 sub.deleteBtn:Hide()
+                sub.editBtn:Hide()
+                sub.actionBtn:SetWidth(125)
+                sub.actionBtn:ClearAllPoints()
+                sub.actionBtn:SetPoint("RIGHT", -8, 0)
 
                 local isGold = (tx.itemID == 0 or tx.itemLink == "GOLD")
                 local isItemTx = not isGold and (tx.itemLink ~= "SUMMARY")
@@ -1912,11 +1921,27 @@ function UI:RefreshLedger()
                             VM.Ledger:ReassignGoldDeposit(tx.id, chosenName)
                         end)
                     end)
-                elseif VM:IsOfficer() and tx.isManual == true then
+                end
+
+                -- Manually entered transactions can be deleted (and gold amounts edited) by officers.
+                if VM:IsOfficer() and VM.Ledger:IsManualTx(tx) then
+                    local leftAnchor = sub.deleteBtn
                     sub.deleteBtn:Show()
                     sub.deleteBtn:SetScript("OnClick", function()
-                        VM.Ledger:DeleteTransaction(tx.id)
+                        UI:ConfirmDeleteTransaction(tx)
                     end)
+                    if isGold then
+                        sub.editBtn:Show()
+                        sub.editBtn:SetScript("OnClick", function()
+                            UI:OpenEditGoldAmount(tx)
+                        end)
+                        leftAnchor = sub.editBtn
+                    end
+                    if sub.actionBtn:IsShown() then
+                        sub.actionBtn:SetWidth(70)
+                        sub.actionBtn:ClearAllPoints()
+                        sub.actionBtn:SetPoint("RIGHT", leftAnchor, "LEFT", -4, 0)
+                    end
                 end
 
                 y = y + 25
@@ -1925,6 +1950,93 @@ function UI:RefreshLedger()
     end
 
     content:SetHeight(math.max(1, y))
+end
+
+--------------------------------------------------------------------------------
+-- Ledger transaction edit / delete dialogs
+--------------------------------------------------------------------------------
+local function GetPopupEditBox(popup)
+    if popup.GetEditBox then return popup:GetEditBox() end
+    return popup.editBox or popup.EditBox
+end
+
+local function DescribeTx(tx)
+    local isGold = (tx.itemID == 0 or tx.itemLink == "GOLD")
+    local who = tx.player or "?"
+    if isGold then
+        return string.format("%s %s (%s)", (tx.type == "OUT") and "gold withdrawal of" or "gold deposit of",
+            VM:FormatMoney((tx.unitPriceAtTime or 0) * (tx.count or 1)), who)
+    end
+    return string.format("%dx %s (%s)", tx.count or 0, tx.itemName or "item", who)
+end
+
+StaticPopupDialogs["VAULTMANAGER_DELETE_TX"] = {
+    text = "Delete this ledger entry?\n\n%s",
+    button1 = YES or "Yes",
+    button2 = NO or "No",
+    OnAccept = function(self, data)
+        data = data or self.data
+        if data then VM.Ledger:DeleteTransaction(data) end
+    end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
+StaticPopupDialogs["VAULTMANAGER_EDIT_GOLD"] = {
+    text = "Edit gold amount for this entry:\n\n%s",
+    button1 = SAVE or "Save",
+    button2 = CANCEL or "Cancel",
+    hasEditBox = true,
+    maxLetters = 12,
+    OnAccept = function(self, data)
+        data = data or self.data
+        local eb = GetPopupEditBox(self)
+        local g = eb and tonumber(eb:GetText())
+        if data and g and g > 0 then
+            VM.Ledger:EditGoldAmount(data, math.floor(g * 10000 + 0.5))
+        else
+            VM:Print("|cffff4444Enter a gold amount greater than 0.|r")
+        end
+    end,
+    EditBoxOnEnterPressed = function(self)
+        local parent = self:GetParent()
+        local btn = parent.button1 or (parent.GetButton1 and parent:GetButton1())
+        if btn then
+            btn:Click()
+        else
+            StaticPopupDialogs["VAULTMANAGER_EDIT_GOLD"].OnAccept(parent, parent.data)
+            parent:Hide()
+        end
+    end,
+    EditBoxOnEscapePressed = function(self)
+        self:GetParent():Hide()
+    end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
+function UI:ConfirmDeleteTransaction(tx)
+    if not tx then return end
+    local dialog = StaticPopup_Show("VAULTMANAGER_DELETE_TX", DescribeTx(tx), nil, tx.id)
+    if dialog then dialog.data = tx.id end
+end
+
+function UI:OpenEditGoldAmount(tx)
+    if not tx then return end
+    local dialog = StaticPopup_Show("VAULTMANAGER_EDIT_GOLD", DescribeTx(tx), nil, tx.id)
+    if not dialog then return end
+    dialog.data = tx.id
+    local eb = GetPopupEditBox(dialog)
+    if eb then
+        local g = ((tx.unitPriceAtTime or 0) * (tx.count or 1)) / 10000
+        eb:SetText((g == math.floor(g)) and tostring(math.floor(g)) or string.format("%.2f", g))
+        eb:HighlightText()
+        eb:SetFocus()
+    end
 end
 
 --------------------------------------------------------------------------------

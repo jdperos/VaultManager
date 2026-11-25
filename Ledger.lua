@@ -126,7 +126,7 @@ end
 
 function Ledger:RecordGoldDeposit(playerName, copperAmount, source, rawSender, attributedTo)
     local now = time()
-    local isMan = (source == "MANUAL_GOLD" or source == "MANUAL")
+    local isMan = (type(source) == "string" and source:sub(1, 6) == "MANUAL")
     local finalPlayer = attributedTo or playerName
     local tx = {
         id = GenerateTxID("GOLD_IN"),
@@ -203,11 +203,34 @@ function Ledger:AssignUnattributed(txID, memberName)
     if VM.UI then VM.UI:RefreshAll() end
 end
 
+-- A transaction is "manual" when an officer entered it by hand (any MANUAL* source),
+-- as opposed to one imported from the guild bank logs.
+function Ledger:IsManualTx(tx)
+    if not tx then return false end
+    if tx.isManual then return true end
+    local src = tx.source
+    return type(src) == "string" and src:sub(1, 6) == "MANUAL"
+end
+
 function Ledger:DeleteTransaction(txID)
     if not VM:IsOfficer() then return end
     local tx = VM.db.ledger[txID]
-    if not tx or not tx.isManual then return end
+    if not tx or not self:IsManualTx(tx) then return end
     tx.deleted = true
+    tx.updatedAt = time()
+    VM.Comms:BroadcastTransaction(tx)
+    if VM.UI then VM.UI:RefreshAll() end
+end
+
+function Ledger:EditGoldAmount(txID, copperAmount)
+    if not VM:IsOfficer() then return end
+    local tx = VM.db.ledger[txID]
+    if not tx or not self:IsManualTx(tx) then return end
+    if not (tx.itemID == 0 or tx.itemLink == "GOLD") then return end
+    copperAmount = math.floor(tonumber(copperAmount) or 0)
+    if copperAmount <= 0 then return end
+    tx.unitPriceAtTime = copperAmount
+    tx.count = 1
     tx.updatedAt = time()
     VM.Comms:BroadcastTransaction(tx)
     if VM.UI then VM.UI:RefreshAll() end
