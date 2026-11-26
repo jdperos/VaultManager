@@ -1352,7 +1352,9 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
         if VM.db.ledger then
             local seenLogs = {}
             for id, tx in pairs(VM.db.ledger) do
-                if tx and tx.timestamp then
+                -- Gold is excluded: this signature ignores the amount, so it deleted every
+                -- same-day gold entry after the first. Gold log imports dedupe themselves.
+                if tx and tx.timestamp and tx.itemLink ~= "GOLD" then
                     local dayKey = date("%Y-%m-%d", tx.timestamp)
                     local itemKey = (tx.itemID and tx.itemID > 0) and tostring(tx.itemID) or tostring(tx.itemLink or "GOLD")
                     local sig = string.format("%s:%s:%s:%s:%s:%s", tostring(tx.tab or 1), tostring(tx.type or "IN"), tostring(tx.player or ""), itemKey, tostring(tx.count or 1), dayKey)

@@ -124,7 +124,8 @@ function Ledger:RecordDeposit(playerName, itemID, itemLink, count, source)
     return tx
 end
 
-function Ledger:RecordGoldDeposit(playerName, copperAmount, source, rawSender, attributedTo)
+-- timestamp (optional): when the deposit happened, e.g. the time read from the bank log.
+function Ledger:RecordGoldDeposit(playerName, copperAmount, source, rawSender, attributedTo, timestamp)
     local now = time()
     local isMan = (type(source) == "string" and source:sub(1, 6) == "MANUAL")
     local finalPlayer = attributedTo or playerName
@@ -140,7 +141,7 @@ function Ledger:RecordGoldDeposit(playerName, copperAmount, source, rawSender, a
         count = 1,
         unitPriceAtTime = copperAmount or 0,
         chargedUnitPrice = 0,
-        timestamp = now,
+        timestamp = timestamp or now,
         updatedAt = now,
         officer = VM:GetPlayerName(),
         source = source or "BANK_MONEY_LOG",
@@ -153,7 +154,7 @@ function Ledger:RecordGoldDeposit(playerName, copperAmount, source, rawSender, a
     return tx
 end
 
-function Ledger:RecordGoldWithdrawal(playerName, copperAmount, source)
+function Ledger:RecordGoldWithdrawal(playerName, copperAmount, source, timestamp)
     local now = time()
     local tx = {
         id = GenerateTxID("GOLD_OUT"),
@@ -165,7 +166,7 @@ function Ledger:RecordGoldWithdrawal(playerName, copperAmount, source)
         count = 1,
         unitPriceAtTime = copperAmount or 0,
         chargedUnitPrice = 0,
-        timestamp = now,
+        timestamp = timestamp or now,
         updatedAt = now,
         officer = VM:GetPlayerName(),
         source = source or "BANK_MONEY_LOG",
@@ -197,6 +198,7 @@ end
 function Ledger:AssignUnattributed(txID, memberName)
     local tx = VM.db.ledger[txID]
     if not tx then return end
+    tx.rawSender = tx.rawSender or tx.player -- keep who appears in the bank log
     tx.player = VM:NormalizeName(memberName)
     tx.updatedAt = time()
     VM.Comms:BroadcastTransaction(tx)

@@ -55,6 +55,62 @@ local GB_API = {
     end,
 }
 
+-- Guild bank log lines report how long ago they happened (years, months, days, hours).
+-- Convert that to an approximate absolute timestamp. Hours are truncated by the game, so
+-- the result is at most ~1 hour later than the real time (more for entries a month+ old).
+-- Returns nil when the client provides no time data.
+local function LogTimeToTimestamp(years, months, days, hours)
+    if years == nil and months == nil and days == nil and hours == nil then return nil end
+    local ago = ((tonumber(years) or 0) * 365 + (tonumber(months) or 0) * 30 + (tonumber(days) or 0)) * 86400
+        + (tonumber(hours) or 0) * 3600
+    return time() - ago
+end
+
+-- How far a log line's computed time may drift between scans.
+local function LogTimeSlack(years, months)
+    if (tonumber(years) or 0) > 0 or (tonumber(months) or 0) > 0 then
+        return 3 * 86400 -- month/year values are coarse approximations
+    end
+    return 2 * 3600
+end
+
+-- Gold log lines older than this are not imported: ledger entries older than 60 days are
+-- rolled into monthly summaries, after which a still-visible log line could be re-imported.
+local MAX_GOLD_LOG_AGE = 55 * 86400
+
+-- Officer hand-outs (request fulfillments and manual assignments) explain an officer's
+-- withdrawal on a Free-for-All tab, so the withdrawal must not be recorded a second time.
+local HANDOUT_MATCH_WINDOW = 24 * 3600
+
+local function IsOfficerHandout(tx)
+    return tx.type == "OUT" and (tx.source == "REQUEST" or tx.source == "MANUAL_ASSIGN")
+end
+
+local function HandoutMatchesLogLine(tx, data)
+    if tx.deleted then return false end
+    local withdrawer = VM:NormalizeName(tx.withdrawnBy or tx.officer or "")
+    if withdrawer ~= data.normName then return false end
+    if tonumber(tx.count) ~= data.count then return false end
+    -- Entries received from other officers do not carry the tab, so a missing tab matches any.
+    if tx.tab ~= nil and tonumber(tx.tab) ~= data.tab then return false end
+    -- Request entries may store the item name in itemID when the ID was unknown; fall back to the link.
+    local txID = tonumber(tx.itemID) or tonumber(tostring(tx.itemLink or ""):match("item:(%d+)"))
+    local txItemKey = (txID and txID > 0) and tostring(txID) or tostring(tx.itemLink or tx.itemName or "")
+    local dataItemKey = (data.itemID > 0) and tostring(data.itemID) or data.cleanLink
+    if txItemKey ~= dataItemKey then return false end
+    if data.logTs then
+        return math.abs((tx.timestamp or 0) - data.logTs) <= HANDOUT_MATCH_WINDOW
+    end
+    return math.abs((tx.timestamp or 0) - data.computedTimestamp) <= 172800
+end
+
+-- The person who appears in the bank's money log for a log-imported gold entry.
+-- Deposits may since have been reassigned to another member; rawSender keeps the original.
+local function GoldLogActor(tx)
+    if tx.rawSender and tx.rawSender ~= "" then return tx.rawSender end
+    return tx.player
+end
+
 function Scanner:GetScanStatus()
     local isBankOpen = GuildBankFrame and GuildBankFrame:IsVisible()
     if self.scanState == "SCANNING" then
@@ -391,7 +447,7 @@ function Scanner:ScanLogs()
         local snapshotCounts = {}
         local txDataList = {}
         for i = 1, numTx do
-            local txType, name, itemLink, count = GB_API.GetTransaction(tab, i)
+            local txType, name, itemLink, count, _, _, years, months, days, hours = GB_API.GetTransaction(tab, i)
             if name and name:find("%[") and not (itemLink and itemLink:find("%[")) then
                 local temp = name
                 name = itemLink
@@ -420,6 +476,7 @@ function Scanner:ScanLogs()
                     cleanLink = cleanLink,
                     count = count,
                     computedTimestamp = computedTimestamp,
+                    logTs = LogTimeToTimestamp(years, months, days, hours),
                     tupleKey = tupleKey,
                     isFFA = isFFA
                 })
@@ -429,7 +486,11 @@ function Scanner:ScanLogs()
         for _, data in ipairs(txDataList) do
             local existingCount = 0
             for _, existingTx in pairs(VM.db.ledger) do
-                if not existingTx.deleted and existingTx.type == data.txDir and (existingTx.tab or 1) == data.tab and existingTx.player == data.normName and existingTx.count == data.count and (existingTx.isFFA == data.isFFA) then
+                if data.txDir == "OUT" and IsOfficerHandout(existingTx) then
+                    if HandoutMatchesLogLine(existingTx, data) then
+                        existingCount = existingCount + 1
+                    end
+                elseif not existingTx.deleted and existingTx.type == data.txDir and (existingTx.tab or 1) == data.tab and existingTx.player == data.normName and existingTx.count == data.count and (existingTx.isFFA == data.isFFA) then
                     local exItemKey = (existingTx.itemID and existingTx.itemID > 0) and tostring(existingTx.itemID) or tostring(existingTx.itemLink or existingTx.itemName or "")
                     local dataItemKey = (data.itemID > 0) and tostring(data.itemID) or data.cleanLink
                     if exItemKey == dataItemKey then
@@ -507,71 +568,108 @@ function Scanner:ScanMoneyLogs()
     end
     local numMoneyTx = GB_API.GetNumMoneyTransactions()
     local addedCount = 0
-    VM.db.processedBankLogs = VM.db.processedBankLogs or {}
+    local now = time()
 
+    -- 1. Read the visible log and group identical lines (same direction, person and amount).
+    local groups, groupOrder = {}, {}
     for i = 1, numMoneyTx do
-        local txType, name, amount = GB_API.GetMoneyTransaction(i)
+        local txType, name, amount, years, months, days, hours = GB_API.GetMoneyTransaction(i)
         local typeStr = tostring(txType or ""):lower()
 
-        -- Filter out repairs and tab purchases explicitly
-        if typeStr:find("repair") or typeStr:find("buytab") then
-            -- Ignore operational expenses
-        else
+        -- Filter out repairs and tab purchases explicitly (operational expenses)
+        if not (typeStr:find("repair") or typeStr:find("buytab")) then
             local copper = tonumber(amount) or 0
-            if copper > 0 then
+            local isDeposit = (typeStr:find("deposit") or typeStr == "1")
+            local isWithdraw = (typeStr:find("withdraw") or typeStr == "2")
+            if copper > 0 and (isDeposit or isWithdraw) then
                 local normName = (name and name ~= "") and VM:NormalizeName(name) or "UNATTRIBUTED"
-                local isDeposit = (typeStr:find("deposit") or typeStr == "1")
-                local isWithdraw = (typeStr:find("withdraw") or typeStr == "2")
+                local dir = isDeposit and "IN" or "OUT"
+                local logTs = LogTimeToTimestamp(years, months, days, hours)
+                if not logTs or (now - logTs) <= MAX_GOLD_LOG_AGE then
+                    local key = string.format("%s:%s:%d", dir, normName, copper)
+                    local g = groups[key]
+                    if not g then
+                        g = { dir = dir, normName = normName, copper = copper, entries = {}, hasTime = true, slack = 0 }
+                        groups[key] = g
+                        table.insert(groupOrder, key)
+                    end
+                    if logTs then
+                        local s = LogTimeSlack(years, months)
+                        if s > g.slack then g.slack = s end
+                    else
+                        g.hasTime = false
+                    end
+                    table.insert(g.entries, { index = i, ts = logTs })
+                end
+            end
+        end
+    end
 
-                if isDeposit or isWithdraw then
-                    local prefix = isDeposit and "money_in" or "money_out"
-                    local sig = string.format("%s_%d_%s_%d", prefix, i, normName, copper)
-                    if not VM.db.processedBankLogs[sig] then
-                        VM.db.processedBankLogs[sig] = true
-                        local exists = false
-                        for _, existingTx in pairs(VM.db.ledger) do
-                            if not existingTx.deleted and existingTx.player == normName and (existingTx.unitPriceAtTime * (existingTx.count or 1)) == copper and existingTx.itemLink == "GOLD" and ((isDeposit and existingTx.type == "IN") or (isWithdraw and existingTx.type == "OUT")) then
-                                exists = true
-                                break
-                            end
-                        end
+    -- 2. For each group, count the log-imported ledger entries that already account for these
+    --    lines, and import only the remainder (the newest lines). Repeat deposits of the same
+    --    amount by the same person are separate lines and are therefore all recorded.
+    for _, key in ipairs(groupOrder) do
+        local g = groups[key]
+        if g.hasTime then
+            table.sort(g.entries, function(a, b)
+                if a.ts ~= b.ts then return a.ts < b.ts end
+                return a.index < b.index
+            end)
+        else
+            table.sort(g.entries, function(a, b) return a.index < b.index end)
+        end
 
-                        if not exists then
-                            if isDeposit then
-                                -- Trade-to-Bank Auto-Attribution
-                                local attributedTo = normName
-                                local rawSender = normName
-                                if VM.pendingTradePayments and #VM.pendingTradePayments > 0 then
-                                    local cutoff = time() - 600
-                                    for idx = #VM.pendingTradePayments, 1, -1 do
-                                        local p = VM.pendingTradePayments[idx]
-                                        if p.timestamp < cutoff then
-                                            table.remove(VM.pendingTradePayments, idx)
-                                        elseif p.amount == copper then
-                                            attributedTo = p.payer
-                                            rawSender = normName
-                                            table.remove(VM.pendingTradePayments, idx)
-                                            VM:Print(string.format("Auto-attributed %s gold deposit to |cffffff00%s|r (from recent trade).",
-                                                VM:FormatMoney(copper), attributedTo))
-                                            break
-                                        end
-                                    end
-                                end
+        -- Ledger entries recorded from a line are never earlier than (line time - slack).
+        -- Without time data from the client, fall back to counting all matching entries.
+        local lowerBound = g.hasTime and (g.entries[1].ts - g.slack) or nil
 
-                                VM.Ledger:RecordGoldDeposit(attributedTo, copper, "BANK_MONEY_LOG", rawSender)
+        local existing = 0
+        for _, tx in pairs(VM.db.ledger) do
+            -- Deleted entries still count so a removed entry is never re-imported.
+            if tx.source == "BANK_MONEY_LOG" and tx.itemLink == "GOLD" and tx.type == g.dir
+                and ((tx.unitPriceAtTime or 0) * (tx.count or 1)) == g.copper
+                and GoldLogActor(tx) == g.normName
+                and (not lowerBound or (tx.timestamp or 0) >= lowerBound) then
+                existing = existing + 1
+            end
+        end
 
-                                if attributedTo == normName and normName == VM:GetPlayerName() and VM:IsOfficer() then
-                                    VM:Print(string.format("Gold deposit of %s recorded. Use 'Reassign' in the Ledger if this was paid by another member.",
-                                        VM:FormatMoney(copper)))
-                                end
-                            else
-                                VM.Ledger:RecordGoldWithdrawal(normName, copper, "BANK_MONEY_LOG")
-                            end
-                            addedCount = addedCount + 1
+        for n = existing + 1, #g.entries do
+            local entry = g.entries[n]
+            local ts = entry.ts or now
+            local copper = g.copper
+            local normName = g.normName
+            if g.dir == "IN" then
+                -- Trade-to-Bank Auto-Attribution (only for deposits that just happened)
+                local attributedTo = normName
+                local rawSender = normName
+                if (now - ts) <= 3600 and VM.pendingTradePayments and #VM.pendingTradePayments > 0 then
+                    local cutoff = now - 600
+                    for idx = #VM.pendingTradePayments, 1, -1 do
+                        local p = VM.pendingTradePayments[idx]
+                        if p.timestamp < cutoff then
+                            table.remove(VM.pendingTradePayments, idx)
+                        elseif p.amount == copper then
+                            attributedTo = p.payer
+                            rawSender = normName
+                            table.remove(VM.pendingTradePayments, idx)
+                            VM:Print(string.format("Auto-attributed %s gold deposit to |cffffff00%s|r (from recent trade).",
+                                VM:FormatMoney(copper), attributedTo))
+                            break
                         end
                     end
                 end
+
+                VM.Ledger:RecordGoldDeposit(attributedTo, copper, "BANK_MONEY_LOG", rawSender, nil, ts)
+
+                if attributedTo == normName and normName == VM:GetPlayerName() and VM:IsOfficer() then
+                    VM:Print(string.format("Gold deposit of %s recorded. Use 'Reassign' in the Ledger if this was paid by another member.",
+                        VM:FormatMoney(copper)))
+                end
+            else
+                VM.Ledger:RecordGoldWithdrawal(normName, copper, "BANK_MONEY_LOG", ts)
             end
+            addedCount = addedCount + 1
         end
     end
 
