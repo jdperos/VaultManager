@@ -1883,6 +1883,23 @@ function Fulfillment:OnGuildBankOpened(attempt, openedAt)
 end
 
 -- Safe bag-to-target attachment with 2-step split via an empty bag slot (Classic-safe)
+-- Items of a request that are already in the trade window (they stay locked in the bags)
+local function CountInTrade(req)
+    local total = 0
+    for slot = 1, 6 do
+        local name, _, count = nil, nil, nil
+        if GetTradePlayerItemInfo then name, _, count = GetTradePlayerItemInfo(slot) end
+        if name then
+            local link = GetTradePlayerItemLink and GetTradePlayerItemLink(slot)
+            local id = link and tonumber(link:match("item:(%d+)")) or 0
+            if DoesItemMatchRequest(id, (link and link:match("%[(.-)%]")) or name, req) then
+                total = total + (tonumber(count) or 1)
+            end
+        end
+    end
+    return total
+end
+
 local function AttachItemsFromBags(req, attachFn)
     local remaining = tonumber(req.count) or 1
     local exactOrSmaller = {}
@@ -2181,12 +2198,30 @@ function Fulfillment:PopulateTradeAll(targetName)
         return false
     end
 
+    -- What was already in the trade window before this click counts toward the orders (shared in order)
+    local alreadyPlaced = {}
+    do
+        local pool = {}
+        for _, req in ipairs(items) do
+            local key = tostring(req.itemID or req.itemName)
+            if pool[key] == nil then pool[key] = CountInTrade(req) end
+            local use = math.min(pool[key], tonumber(req.count) or 1)
+            pool[key] = pool[key] - use
+            alreadyPlaced[req.id] = use
+        end
+    end
+
     local idx = 0
     local function Next()
         idx = idx + 1
         local req = items[idx]
         if not req then return end
-        local left = AttachItemsFromBags(req, AttachToTrade)
+        local need = (tonumber(req.count) or 1) - (alreadyPlaced[req.id] or 0)
+        local left = 0
+        if need > 0 then
+            local part = setmetatable({ count = need }, { __index = req })
+            left = AttachItemsFromBags(part, AttachToTrade)
+        end
         if left > 0 then
             VM:Print(string.format("|cffffaa00Trade window is full or %d %s missing — deliver the rest in the next trade.|r",
                 left, req.itemLink or req.itemName or "Item"))
@@ -2252,7 +2287,8 @@ function Fulfillment:PopulateTrade(req)
         if goldAmt > 0 and SetTradeMoney then
             SetTradeMoney(goldAmt)
         end
-        self:SendTradeFulfillWhisper(req, rawTarget)
+        self.fulfillStarted[req.id] = true
+        self:WhisperTradeOrder(req, rawTarget, tradeTarget)
         return
     end
 
@@ -2268,18 +2304,37 @@ function Fulfillment:PopulateTrade(req)
         return nil
     end
 
-    local left = AttachItemsFromBags(req, function()
-        local slot = FindNextEmptyTradeSlot()
-        if not slot then return false end
-        ClickTradeButton(slot)
-        nextTradeSlot = slot + 1
-        return true
-    end)
+    local need = (tonumber(req.count) or 1) - CountInTrade(req)
+    local left = 0
+    if need > 0 then
+        local part = setmetatable({ count = need }, { __index = req })
+        left = AttachItemsFromBags(part, function()
+            local slot = FindNextEmptyTradeSlot()
+            if not slot then return false end
+            ClickTradeButton(slot)
+            nextTradeSlot = slot + 1
+            return true
+        end)
+    end
 
     if left > 0 then
         VM:Print(string.format("|cffffaa00Placed available items in trade, but %d more %s missing from bags.|r",
             left, req.itemLink or req.itemName or "Item"))
     end
 
-    self:SendTradeFulfillWhisper(req, rawTarget)
+    self.fulfillStarted[req.id] = true
+    self:WhisperTradeOrder(req, rawTarget, tradeTarget)
+end
+
+-- Whisper for a single order through the delivery module (full roster name first, first-name
+-- fallback, older debt included). Once per order per trade.
+function Fulfillment:WhisperTradeOrder(req, rawTarget, tradeTarget)
+    if whisperedInCurrentTrade[req.id] then return end
+    whisperedInCurrentTrade[req.id] = true
+    if VM.Delivery and VM.Delivery.WhisperTradeSummary then
+        VM.Delivery:WhisperTradeSummary(rawTarget, tradeTarget, { req })
+    else
+        whisperedInCurrentTrade[req.id] = nil
+        self:SendTradeFulfillWhisper(req, rawTarget)
+    end
 end

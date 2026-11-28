@@ -192,3 +192,25 @@ check("pre-reset request ignored", VM.db.requests.OLD10 == nil)
 VM.db.epochAt = nil
 M.playerRank = 1; M.playerName = "Thallock"
 M.dumpErrors("replay")
+
+-- 18) Single "Fill Trade": whisper falls back to the full roster name; an item already in the
+--     trade window is not reported as missing
+M.playerRank = 1; M.playerName = "Thallock"
+recv("REQ|T18|Mango|19146|1|1|PENDING|1764299020|1764299020|||1|PERCENT|50|Devout Belt||0|0|1|0||||0|", "Mango")
+VM.Fulfillment:ApproveRequest("T18")
+local t18 = VM.db.requests.T18
+t18.status = "PREPARED"; t18.preparedBy = VM:GetPlayerName()
+M.bags[0][9] = { id = 19146, count = 1 }
+VM.db.nameFormat = {}
+M.offlineNames = { ["Mango"] = true }
+M.whispers = {}; M.prints = {}
+M.doTrade("Mango"); M.advance(0.5)
+VM.Fulfillment:PopulateTrade(t18); M.advance(2)
+local fullTried = false for _, w in ipairs(M.whispers) do if w.target == "Mango Tidecaller" then fullTried = true end end
+check("single fill trade whisper reaches full name", fullTried)
+M.prints = {}
+VM.Fulfillment:PopulateTrade(t18); M.advance(1)
+local missing = false for _, p in ipairs(M.prints) do if p:find("missing from bags") then missing = true end end
+check("item already in trade not reported missing", not missing)
+M.offlineNames = {}
+M.dumpErrors("filltrade")
