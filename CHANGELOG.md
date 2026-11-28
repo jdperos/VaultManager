@@ -61,6 +61,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Monthly Ledger Compaction** is paused for now so that all clients keep identical Ledger data. Old deletion records are still cleaned up after 90 days.
 
 ### Fixed
+- **Withdraw of several stacks:** Requests that need more than one stack (e.g. 10 potions that stack to 5) no longer stop after the first stack. Vault Manager waits for the Guild Bank to finish each move before taking the next stack. If a withdrawal still stops halfway, the next *Withdraw* only takes the missing items instead of the full amount again.
 - Fixed Vault Manager failing to start its Guild Bank, sync and delivery features on clients that do not know the old Guild Bank open/close events.
 - Vault Manager now detects an open Guild Bank on clients and bag addons that do not report it (no Guild Bank open event, hidden default Guild Bank window). Withdraw, Return and scanning no longer depend on that detection: they are attempted directly and checked afterwards.
 - Fixed Vault Manager closing again right after opening automatically at the Guild Bank.
