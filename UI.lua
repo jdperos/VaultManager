@@ -84,6 +84,58 @@ if StaticPopupDialogs then
 end
 
 if StaticPopupDialogs then
+    local function PopupEditBox(dialog)
+        return dialog.editBox or dialog.EditBox or (dialog.GetName and _G[(dialog:GetName() or "") .. "EditBox"])
+    end
+    StaticPopupDialogs["VAULTMANAGER_RENAME_TAB"] = {
+        text = "New name for Guild Bank Tab %s (max 16 characters).\nThe Guild Master is asked to approve it at the Guild Bank. Leave empty to remove a suggestion.",
+        button1 = "Suggest",
+        button2 = "Cancel",
+        hasEditBox = true,
+        maxLetters = 16,
+        OnShow = function(dialog)
+            local eb = PopupEditBox(dialog)
+            local d = dialog.data
+            local p = d and VM:GetPendingTabRename(d.tab)
+            if eb then eb:SetText(p and p.name or "") eb:SetFocus() end
+        end,
+        OnAccept = function(dialog, data)
+            local d = data or dialog.data
+            local eb = PopupEditBox(dialog)
+            if d and eb then VM:ProposeTabRename(d.tab, eb:GetText()) end
+        end,
+        EditBoxOnEnterPressed = function(editBox)
+            local dialog = editBox:GetParent()
+            local d = dialog and dialog.data
+            if d then VM:ProposeTabRename(d.tab, editBox:GetText()) end
+            if dialog then dialog:Hide() end
+        end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+        preferredIndex = 3,
+    }
+    StaticPopupDialogs["VAULTMANAGER_APPROVE_TAB_RENAME"] = {
+        text = "%s suggests renaming Guild Bank %s to \"%s\".\n\nRename the tab?",
+        button1 = "Rename",
+        button2 = "Reject",
+        OnAccept = function(dialog, data)
+            local d = data or dialog.data
+            if d then VM:ResolveTabRename(d.tab, true) end
+        end,
+        OnCancel = function(dialog, data, reason)
+            local d = data or dialog.data
+            -- Only an explicit Reject click rejects; closing it by other means asks again next time
+            if d and reason == "clicked" then VM:ResolveTabRename(d.tab, false) end
+        end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+        preferredIndex = 3,
+    }
+end
+
+if StaticPopupDialogs then
     StaticPopupDialogs["VAULTMANAGER_DELETE_TX"] = {
         text = "Delete this Ledger entry for all guild members?\n\n%s\n\nThe deletion is synced as a tombstone and the entry will not be re-imported from the Guild Bank log.",
         button1 = "Delete",
@@ -2583,7 +2635,7 @@ function UI:RefreshInventory()
             btn:ClearAllPoints()
             btn:SetPoint("TOPLEFT", 10 + (visibleSlot - 1) * 86, -8)
             btn:Show()
-            btn:SetText(tabData.name or ("Tab " .. i))
+            btn:SetText(VM:GetTabDisplayName(i))
         else
             btn:Hide()
         end
@@ -3216,11 +3268,7 @@ function UI:RefreshRequests()
                     local owed = VM.Fulfillment:GetOwedAmount(req)
                     local tabTag = ""
                     if not req.isGoldRequest and req.tab and tonumber(req.tab) and tonumber(req.tab) > 0 then
-                        local tData = VM.db.inventory and VM.db.inventory.tabs and VM.db.inventory.tabs[tonumber(req.tab)]
-                        local tName = tData and tData.name
-                        tabTag = (tName and tName ~= "" and tName ~= ("Tab " .. req.tab))
-                            and string.format("  |cff8899aa[Tab %d: %s]|r", req.tab, tName)
-                            or string.format("  |cff8899aa[Tab %d]|r", req.tab)
+                        tabTag = string.format("  |cff8899aa[%s]|r", VM:FormatTabLabel(tonumber(req.tab)))
                     end
 
                     -- Line 1: Main info
@@ -5124,9 +5172,23 @@ function UI:BuildSettingsPanel(panel)
         r.saveBtn = CreateModernButton(r, 62, 20, "Save", THEME.accent)
         r.saveBtn:SetPoint("LEFT", 374, 0)
         AttachHelp(r.saveBtn, "Saves the rule for this tab and shares it with the guild. Prices of requests that are already approved do not change.")
+        r.renameBtn = CreateModernButton(r, 60, 20, "Rename")
+        r.renameBtn:SetPoint("LEFT", 442, 0)
+        r.renameBtn:SetScript("OnClick", function()
+            if not VM:IsOfficer() or not StaticPopup_Show then return end
+            local dlg = StaticPopup_Show("VAULTMANAGER_RENAME_TAB", tostring(r.tabIndex))
+            if dlg then dlg.data = { tab = r.tabIndex } end
+        end)
+        r.renameBtn:HookScript("OnEnter", function(selfBtn)
+            if not selfBtn.tooltipText then return end
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_TOP")
+            GameTooltip:SetText(selfBtn.tooltipText, 1, 1, 1, 1, true)
+            GameTooltip:Show()
+        end)
+        r.renameBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
         r.status = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        r.status:SetPoint("LEFT", 446, 0)
-        r.status:SetWidth(262)
+        r.status:SetPoint("LEFT", 508, 0)
+        r.status:SetWidth(200)
         r.status:SetJustifyH("LEFT")
         r.freeBtn:SetScript("OnClick", function() if VM:IsAdmin() then r.selectedMode = "FREE"; UI:RefreshSettings() end end)
         r.pctBtn:SetScript("OnClick", function() if VM:IsAdmin() then r.selectedMode = "PERCENT"; UI:RefreshSettings() end end)
@@ -5348,10 +5410,14 @@ function UI:RefreshSettings()
             r:Show()
             y = y + 27
 
-            local tabData = VM.db.inventory and VM.db.inventory.tabs and VM.db.inventory.tabs[i]
-            local tabName = (tabData and tabData.name) or string.format("Tab %d", i)
             local rule = VM:GetTabRule(i)
-            r.label:SetText(string.format("Tab %d: %s", i, tabName))
+            r.label:SetText(VM:FormatTabLabel(i))
+            local pend = VM:GetPendingTabRename(i)
+            r.renameBtn.tooltipText = pend
+                and string.format("Rename to \"%s\" suggested by %s — waiting for the Guild Master at the Guild Bank. Click to change or remove the suggestion.", pend.name, pend.by or "?")
+                or "Suggest a new name for this tab. The Guild Master is asked to approve it when they open the Guild Bank."
+            r.renameBtn:SetText(pend and "Pending" or "Rename")
+            if isOfficer then r.renameBtn:Enable() else r.renameBtn:Disable() end
             if not r.userEditedPct then r.pctBox:SetText(tostring(rule.percent or 50)) end
             if not r.selectedMode then r.selectedMode = rule.mode or "FREE" end
 

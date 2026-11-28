@@ -1865,12 +1865,30 @@ function Fulfillment:RemindHeldPayments()
     if dlg then dlg.data = { amount = amount } end
 end
 
+-- Guild Master at the bank: ask about suggested tab names (one at a time)
+function Fulfillment:PromptTabRenames()
+    if not VM:IsAdmin() or not StaticPopup_Show then return end
+    for i = 1, 8 do
+        local p = VM:GetPendingTabRename(i)
+        if p and VM:CanRenameBankTab(i) then
+            local dlg = StaticPopup_Show("VAULTMANAGER_APPROVE_TAB_RENAME", p.by or "An officer", VM:FormatTabLabel(i), p.name)
+            if dlg then dlg.data = { tab = i } end
+            return
+        end
+    end
+end
+
 function Fulfillment:OnGuildBankOpened(attempt, openedAt)
     attempt = attempt or 1
     if attempt == 1 and C_Timer and C_Timer.After then
         C_Timer.After(2, function()
             if VM.BankScanner and VM.BankScanner.IsBankOpen and VM.BankScanner:IsBankOpen() then
                 Fulfillment:RemindHeldPayments()
+            end
+        end)
+        C_Timer.After(4, function()
+            if VM.BankScanner and VM.BankScanner.IsBankOpen and VM.BankScanner:IsBankOpen() then
+                Fulfillment:PromptTabRenames()
             end
         end)
     end

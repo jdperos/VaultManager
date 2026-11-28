@@ -11,11 +11,13 @@ All notable changes to **Vault Manager** will be documented in this file.
 - `/vm perf` shows how much time Vault Manager spends on its heavy tasks and whether frame hitches happened while it was busy (`/vm perf reset` starts over).
 - **Where the payment is:** Delivered requests show *Paid … — held by <officer>* until that officer deposits the gold in the Guild Bank, then *Paid … — deposited*. Officers see at the top of *Requests* how much member gold each officer still holds (red after 3 days).
 - **Deposit reminder:** An officer who holds member payments is reminded when opening the Guild Bank and can deposit the amount with one click.
+- **Rename Guild Bank tabs:** Officers can suggest a name for a tab in *Settings* (*Rename*). The Guild Master is asked to approve or reject it when opening the Guild Bank; approved names are used in Vault Manager for everyone and the tab is renamed in the game where the client allows it.
 
 ### Changed
 - **Faster vault sync:** When only a few items changed, only those items are sent to guildmates instead of the whole vault, and an unchanged vault is not sent again at all. Members on older versions still receive the full vault.
 
 ### Fixed
+- Unnamed Guild Bank tabs are shown as *Tab 1* instead of *Tab 1: Tab 1*.
 - Fixed *Fill Trade* for a single order not reaching members with two-word names: the trade message now uses the full name (with first-name fallback) and includes older debt, like *Fill All*.
 - Fixed *Fill Trade* reporting items as missing from your bags when they were already in the trade window.
 - Fixed vault items (gear, crafting reagents and more) moving to *Other* after receiving the vault from a guildmate. The category is no longer fixed while the item information is still loading, and each item keeps the category it had before the sync.

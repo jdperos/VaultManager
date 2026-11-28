@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.1-dev.7 (2026-11-28)"
+VM.BUILD = "1.5.1-dev.8 (2026-11-28)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -1290,6 +1290,92 @@ function VM:ComputeRuleSignature(guildName, tabIdx, rule)
         hash = (hash * 33 + str:byte(i)) % 2147483647
     end
     return string.format("%x", hash)
+end
+
+--------------------------------------------------------------------------------
+-- Guild Bank tab names: an officer suggests a name, the Guild Master approves it at the bank
+-- (renamed in the game when possible). Until the game shows the new name, Vault Manager uses it.
+--------------------------------------------------------------------------------
+local function ScannedTabName(i)
+    local t = VM.db and VM.db.inventory and VM.db.inventory.tabs and VM.db.inventory.tabs[i]
+    local n = t and t.name
+    return (n and n ~= "") and n or nil
+end
+
+function VM:GetTabDisplayName(i)
+    i = tonumber(i) or 1
+    local scanned = ScannedTabName(i)
+    local alias = self.db and self.db.tabAliases and self.db.tabAliases[i]
+    if alias and alias.name and alias.name ~= "" then
+        -- The game name changed since the approval (renamed in the game): the game name wins
+        if not scanned or scanned == alias.base or scanned == alias.name then
+            return alias.name
+        end
+    end
+    return scanned or ("Tab " .. i)
+end
+
+-- "Tab 2" for unnamed tabs, "Tab 2: Consumables" for named ones
+function VM:FormatTabLabel(i)
+    local name = self:GetTabDisplayName(i)
+    if name == ("Tab " .. tostring(i)) then return name end
+    return string.format("Tab %d: %s", tonumber(i) or 1, name)
+end
+
+function VM:GetPendingTabRename(i)
+    local p = self.db and self.db.tabRenames and self.db.tabRenames[tonumber(i) or 0]
+    return (p and p.name and p.name ~= "") and p or nil
+end
+
+-- Renaming Guild Bank tabs in the game is a Guild Master permission
+function VM:CanRenameBankTab(i)
+    if CanEditGuildTabInfo then
+        local ok, res = pcall(CanEditGuildTabInfo, i)
+        if ok and res ~= nil then return res and true or false end
+    end
+    return (IsGuildLeader and IsGuildLeader()) and true or false
+end
+
+function VM:ProposeTabRename(i, name)
+    if not self:IsOfficer() then return end
+    i = tonumber(i)
+    if not i then return end
+    name = strtrim(tostring(name or "")):sub(1, 16)
+    self.db.tabRenames = self.db.tabRenames or {}
+    local now = time()
+    self.db.tabRenames[i] = { name = name, by = self:GetPlayerName(), at = now }
+    if self.Comms and self.Comms.BroadcastTabRename then self.Comms:BroadcastTabRename(i) end
+    if name == "" then
+        self:Print(string.format("Rename suggestion for Tab %d removed.", i))
+    else
+        self:Print(string.format("Suggested renaming Tab %d to \"%s\". The Guild Master is asked to approve it at the Guild Bank.", i, name))
+    end
+    if self.UI then self.UI:RefreshAll() end
+end
+
+-- Guild Master at the bank: approve (rename in the game, use the name in Vault Manager) or reject
+function VM:ResolveTabRename(i, approve)
+    local p = self:GetPendingTabRename(i)
+    if not p or not self:IsAdmin() then return end
+    local now = time()
+    if approve then
+        local scanned = ScannedTabName(i)
+        local renamed = false
+        if SetGuildBankTabInfo and GetGuildBankTabInfo then
+            local _, icon = GetGuildBankTabInfo(i)
+            renamed = pcall(SetGuildBankTabInfo, i, p.name, icon)
+        end
+        self.db.tabAliases = self.db.tabAliases or {}
+        self.db.tabAliases[i] = { name = p.name, base = scanned or ("Tab " .. i), at = now, by = self:GetPlayerName() }
+        if self.Comms and self.Comms.BroadcastTabAlias then self.Comms:BroadcastTabAlias(i) end
+        self:Print(string.format("Tab %d is now called \"%s\"%s.", i, p.name,
+            renamed and "" or " in Vault Manager (rename it in the Guild Bank tab settings to change it in the game too)"))
+    else
+        self:Print(string.format("Rename of Tab %d to \"%s\" rejected.", i, p.name))
+    end
+    self.db.tabRenames[i] = { name = "", by = self:GetPlayerName(), at = now }
+    if self.Comms and self.Comms.BroadcastTabRename then self.Comms:BroadcastTabRename(i) end
+    if self.UI then self.UI:RefreshAll() end
 end
 
 function VM:SetTabRule(tabIndex, mode, percent)

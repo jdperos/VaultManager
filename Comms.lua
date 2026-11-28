@@ -145,6 +145,11 @@ end
 
 function Comms:GetRulesMaxTimestamp(tbl)
     local maxTs = (VM.db and type(VM.db.officerRanks) == "table" and tonumber(VM.db.officerRanks.updatedAt)) or 0
+    for _, key in ipairs({ "tabRenames", "tabAliases" }) do
+        for _, v in pairs((VM.db and VM.db[key]) or {}) do
+            if type(v) == "table" and (tonumber(v.at) or 0) > maxTs then maxTs = tonumber(v.at) end
+        end
+    end
     for _, v in pairs(tbl or {}) do
         if type(v) == "table" and not v.tampered then
             local ts = v.updatedAt or 0
@@ -1063,6 +1068,34 @@ function Comms:OnMessageReceived(msg, sender)
             ScheduleUIRefresh()
         end
 
+    elseif cmd == "TABREN" then
+        -- Rename suggestions come from officers; newest wins
+        if not fromOfficer then return end
+        local i = tonumber(parts[2])
+        local at = tonumber(parts[5]) or 0
+        if not i then return end
+        VM.db.tabRenames = VM.db.tabRenames or {}
+        local cur = VM.db.tabRenames[i]
+        if not cur or at > (tonumber(cur.at) or 0) then
+            VM.db.tabRenames[i] = { name = UnescapeStr(parts[3] or ""), by = UnescapeStr(parts[4] or ""), at = at }
+            ScheduleUIRefresh()
+        end
+        return
+
+    elseif cmd == "TABALIAS" then
+        -- Approved names come only from the Guild Master / officer rank
+        if not VM:IsAdminName(sender) then return end
+        local i = tonumber(parts[2])
+        local at = tonumber(parts[5]) or 0
+        if not i then return end
+        VM.db.tabAliases = VM.db.tabAliases or {}
+        local cur = VM.db.tabAliases[i]
+        if not cur or at > (tonumber(cur.at) or 0) then
+            VM.db.tabAliases[i] = { name = UnescapeStr(parts[3] or ""), base = UnescapeStr(parts[4] or ""), at = at, by = UnescapeStr(parts[6] or "") }
+            ScheduleUIRefresh()
+        end
+        return
+
     elseif cmd == "RULE" then
         local tabIdx = tonumber(parts[2])
         local mode = UnescapeStr(parts[3])
@@ -1524,10 +1557,29 @@ function Comms:BroadcastOfficerRanks(sinceTs)
     self:SendRaw(string.format("ORANKS|%s|%d|%s", table.concat(idx, ","), math.floor(tonumber(cfg.updatedAt) or 0), EscapeStr(cfg.updatedBy or "")))
 end
 
+function Comms:BroadcastTabRename(i)
+    local p = VM.db.tabRenames and VM.db.tabRenames[i]
+    if not p then return end
+    self:SendRaw(string.format("TABREN|%d|%s|%s|%d", i, EscapeStr(p.name or ""), EscapeStr(p.by or ""), math.floor(tonumber(p.at) or 0)))
+end
+
+function Comms:BroadcastTabAlias(i)
+    local a = VM.db.tabAliases and VM.db.tabAliases[i]
+    if not a then return end
+    self:SendRaw(string.format("TABALIAS|%d|%s|%s|%d|%s", i, EscapeStr(a.name or ""), EscapeStr(a.base or ""),
+        math.floor(tonumber(a.at) or 0), EscapeStr(a.by or "")))
+end
+
 function Comms:BroadcastTabRules(sinceTs)
     if not VM.db or not VM.db.tabRules then return end
     self:BroadcastOfficerRanks(sinceTs)
     local minTs = tonumber(sinceTs) or 0
+    for i, p in pairs(VM.db.tabRenames or {}) do
+        if (tonumber(p.at) or 0) > minTs then self:BroadcastTabRename(i) end
+    end
+    for i, a in pairs(VM.db.tabAliases or {}) do
+        if (tonumber(a.at) or 0) > minTs then self:BroadcastTabAlias(i) end
+    end
     local guildName = GetGuildInfo("player") or VM:GetActiveGuildKey() or ""
     for tabIdx, rule in pairs(VM.db.tabRules) do
         if rule and not rule.tampered and (minTs == 0 or (rule.updatedAt or 0) > minTs) then
