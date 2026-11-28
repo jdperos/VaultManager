@@ -749,6 +749,12 @@ function Scanner:RunFullScanPass(isFinal)
     local ok3, res3 = pcall(function() return self:ScanMoneyLogs() end)
     if ok3 then moneyAdded = res3 or 0 else VM:LogDebug("ScanMoneyLogs error: " .. tostring(res3)) end
 
+    -- Withdrawn items that came back are paired automatically, however long ago they were taken
+    if VM.Ledger and VM.Ledger.AutoPairReturns then
+        local okP, errP = pcall(function() return VM.Ledger:AutoPairReturns() end)
+        if not okP then VM:LogDebug("AutoPairReturns error: " .. tostring(errP)) end
+    end
+
     self.scanState = "COMPLETE"
     isScanning = false
     ignoreSlotEventsUntil = GetTime() + 0.6
@@ -1121,14 +1127,6 @@ function Scanner:ScanLogs()
         if entry.occIndex > existingM then
             if entry.isDeposit then
                 local depTx = VM.Ledger:RecordDeposit(entry.normName, entry.itemID, entry.cleanLink, entry.count, "BANK_LOG", entry.computedTimestamp, entry.tab, entry.isFFA)
-                -- Quick return: the same person put back exactly what they took out shortly before => void both
-                if depTx and isOfficer and VM.Ledger.FindQuickReturnMatch then
-                    local outTx = VM.Ledger:FindQuickReturnMatch(depTx)
-                    if outTx then
-                        VM.Ledger:PairTransactions(outTx.id, depTx.id)
-                        VM:LogDebug("Auto-paired quick return: " .. tostring(depTx.itemName))
-                    end
-                end
                 existingCounts[entry.matchKey] = existingM + 1
                 addedCount = addedCount + 1
             else

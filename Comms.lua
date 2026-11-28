@@ -982,6 +982,7 @@ function Comms:OnMessageReceived(msg, sender)
         local stateFlag = isNewFormat and (tonumber(parts[14]) or 0) or 0
         local deleted = (stateFlag == 1)
         local voided = (stateFlag == 2)
+        local noAutoPair = (stateFlag == 3)
         local pairId = (#parts >= 25 and parts[25] ~= "") and UnescapeStr(parts[25]) or nil
         local fulfillmentId = (#parts >= 26 and parts[26] ~= "") and UnescapeStr(parts[26]) or nil
         local updatedAt = tonumber(isNewFormat and parts[15] or parts[14]) or timestamp or 0
@@ -1082,6 +1083,7 @@ function Comms:OnMessageReceived(msg, sender)
             isFFA = isFFA,
             voided = voided or nil,
             pairId = voided and pairId or nil,
+            noAutoPair = (noAutoPair and fromOfficer) or nil,
             fulfillmentId = fulfillmentId,
             isManual = (source == "MANUAL_GOLD" or source == "MANUAL" or source == "MANUAL_ASSIGN" or source == "GUILD_EXPENSE")
         }
@@ -1322,8 +1324,9 @@ function Comms:BroadcastTransaction(tx)
     if not tx or tx.type == "SUMMARY" or tx.isDerived then return end
 
     local maxLen = GetMaxPayloadLen()
-    -- State flag: 0 = active, 1 = deleted (tombstone), 2 = voided (Pair/Void Return)
-    local stateVal = tx.deleted and 1 or (tx.voided and 2 or 0)
+    -- State flag: 0 = active, 1 = deleted (tombstone), 2 = voided (Pair/Void Return),
+    -- 3 = active but manually unpaired (never auto-paired again; older clients read it as active)
+    local stateVal = tx.deleted and 1 or (tx.voided and 2 or (tx.noAutoPair and 3 or 0))
     local cTotalStr = (tx.chargedTotalPrice ~= nil) and tostring(math.floor(tonumber(tx.chargedTotalPrice) or 0)) or ""
     local pPctStr = (tx.pricePercent ~= nil) and tostring(math.floor(tonumber(tx.pricePercent) or 0)) or ""
     local tabStr = (tx.tab ~= nil) and tostring(math.floor(tonumber(tx.tab) or 0)) or ""

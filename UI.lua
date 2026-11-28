@@ -748,7 +748,7 @@ local TAB_HELP = {
             "• |cffff5555Unpaid|r next to a member = money they still owe or that was written off.\n\n" ..
             "|cffffaa00Officers|r\n" ..
             "• |cff26a6f2Reassign|r moves an entry to another member or to the guild (e.g. raid loot deposited by a raider).\n" ..
-            "• |cffffd700Pair|r cancels a withdrawal against its return. |cffff5555X|r deletes an entry for the whole guild (it is not re-imported from the bank log).\n" ..
+            "• A deposit of the same item and amount someone withdrew earlier is paired automatically (any time later). |cffffd700Pair|r / |cffffd700Unpair|r does it by hand; an unpaired entry is never paired automatically again. |cffff5555X|r deletes an entry for the whole guild (it is not re-imported from the bank log).\n" ..
             "• |cffffd700+ Expense|r logs a guild expense; |cff44dd77+ Log Gold|r logs gold given outside the bank.",
     },
     RANKING = {
@@ -3563,7 +3563,7 @@ local function CreateLedgerRow(content)
         end
         local partner = VM.Ledger:FindPairCandidate(tx)
         if not partner then
-            VM:Print("No matching withdrawal/return found to pair with (same main, item and count within 30 days).")
+            VM:Print("No matching withdrawal/return found to pair with (same main, item and count).")
             return
         end
         local outTx = (tx.type == "OUT") and tx or partner

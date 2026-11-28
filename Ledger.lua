@@ -667,8 +667,6 @@ end
 -- Pair / Void Return: an item OUT and its matching return IN (same main, item and count)
 -- are both voided, so they net to 0g regardless of AH price drift or discounted pricing.
 --------------------------------------------------------------------------------
-local PAIR_WINDOW = 30 * 86400
-
 local function IsPairableTx(tx)
     if not tx or tx.deleted or tx.isDerived or tx.type == "SUMMARY" then return false end
     if tx.itemID == 0 or tx.itemLink == "GOLD" or tx.itemLink == "SUMMARY" then return false end
@@ -700,7 +698,7 @@ function Ledger:FindPairCandidate(tx)
             -- The OUT must come before (or within an hour of) the return IN
             local outTs, inTs = (wantType == "OUT") and ots or ts, (wantType == "OUT") and ts or ots
             local gap = inTs - outTs
-            if gap >= -3600 and gap <= PAIR_WINDOW then
+            if gap >= -3600 then
                 local absGap = math.abs(gap)
                 if not bestGap or absGap < bestGap then
                     best, bestGap = other, absGap
@@ -711,28 +709,70 @@ function Ledger:FindPairCandidate(tx)
     return best
 end
 
--- Withdrawal (direct/FFA) by the same canonical actor, same item and count, within 6 hours before a deposit
-local QUICK_RETURN_WINDOW = 6 * 3600
-function Ledger:FindQuickReturnMatch(depTx)
-    if not IsPairableTx(depTx) or depTx.type ~= "IN" then return nil end
-    local actor = VM:CanonicalActor(depTx.rawSender or depTx.player)
-    local itemKey = VM:NormalizeItemKey(depTx.itemID, depTx.itemLink, depTx.itemName)
-    local count = tonumber(depTx.count) or 1
-    local ts = depTx.timestamp or 0
-    local best, bestTs = nil, nil
+-- Automatic return pairing (no time limit): a bank deposit of the same item and count by the same
+-- main voids the most recent unpaired direct/FFA withdrawal before it. Request withdrawals (paid or
+-- quoted) and GUILD/UNATTRIBUTED entries are never paired automatically; manually unpaired entries
+-- (noAutoPair) are left alone.
+local AUTO_PAIR_OUT_SOURCES = { BANK_LOG = true, FFA_SCAN = true }
+
+local function IsAutoPairable(tx)
+    if not IsPairableTx(tx) or tx.voided or tx.noAutoPair or tx.dupOf then return false end
+    if tx.type == "OUT" then return AUTO_PAIR_OUT_SOURCES[tx.source or ""] == true end
+    return tx.source == "BANK_LOG"
+end
+
+function Ledger:AutoPairReturns()
+    if not VM:IsOfficer() or not VM.db or not VM.db.ledger then return 0 end
+    local groups = {}
     for _, tx in pairs(VM.db.ledger) do
-        if tx ~= depTx and tx.type == "OUT" and IsPairableTx(tx) and not tx.voided
-            and (tx.source == "BANK_LOG" or tx.source == "FFA_SCAN")
-            and (tonumber(tx.count) or 1) == count
-            and VM:CanonicalActor(tx.rawSender or tx.player) == actor
-            and VM:NormalizeItemKey(tx.itemID, tx.itemLink, tx.itemName) == itemKey then
-            local d = ts - (tx.timestamp or 0)
-            if d >= -3600 and d <= QUICK_RETURN_WINDOW and (not bestTs or (tx.timestamp or 0) > bestTs) then
-                best, bestTs = tx, tx.timestamp or 0
+        if IsAutoPairable(tx) then
+            local main = MainOf(tx)
+            if main ~= "GUILD" and main ~= "UNATTRIBUTED" then
+                local key = main .. "|" .. tostring(VM:NormalizeItemKey(tx.itemID, tx.itemLink, tx.itemName)) .. "|" .. tostring(tonumber(tx.count) or 1)
+                local g = groups[key]
+                if not g then g = {}; groups[key] = g end
+                g[#g + 1] = tx
             end
         end
     end
-    return best
+
+    local now, paired = time(), 0
+    for _, list in pairs(groups) do
+        if #list > 1 then
+            table.sort(list, function(a, b)
+                local ta, tb = a.timestamp or 0, b.timestamp or 0
+                if ta ~= tb then return ta < tb end
+                if a.type ~= b.type then return a.type == "OUT" end
+                return tostring(a.id) < tostring(b.id)
+            end)
+            local openOuts = {}
+            for _, tx in ipairs(list) do
+                if tx.type == "OUT" then
+                    openOuts[#openOuts + 1] = tx
+                else
+                    -- Most recent open withdrawal (bank log timestamps can be up to an hour off)
+                    local pick
+                    for i = #openOuts, 1, -1 do
+                        if (openOuts[i].timestamp or 0) <= (tx.timestamp or 0) + 3600 then
+                            pick = i
+                            break
+                        end
+                    end
+                    if pick then
+                        local outTx = table.remove(openOuts, pick)
+                        outTx.voided, outTx.pairId, outTx.updatedAt = true, tx.id, now
+                        tx.voided, tx.pairId, tx.updatedAt = true, outTx.id, now
+                        VM.Comms:BroadcastTransaction(outTx)
+                        VM.Comms:BroadcastTransaction(tx)
+                        paired = paired + 1
+                        VM:LogDebug("Auto-paired return: " .. tostring(tx.itemName) .. " x" .. tostring(tx.count))
+                    end
+                end
+            end
+        end
+    end
+    if paired > 0 and VM.UI then VM.UI:RefreshAll() end
+    return paired
 end
 
 function Ledger:PairTransactions(txIdA, txIdB)
@@ -740,8 +780,8 @@ function Ledger:PairTransactions(txIdA, txIdB)
     local a, b = VM.db.ledger[txIdA], VM.db.ledger[txIdB]
     if not IsPairableTx(a) or not IsPairableTx(b) or a.voided or b.voided or a.type == b.type then return false end
     local now = time()
-    a.voided, a.pairId, a.updatedAt = true, b.id, now
-    b.voided, b.pairId, b.updatedAt = true, a.id, now
+    a.voided, a.pairId, a.updatedAt, a.noAutoPair = true, b.id, now, nil
+    b.voided, b.pairId, b.updatedAt, b.noAutoPair = true, a.id, now, nil
     VM.Comms:BroadcastTransaction(a)
     VM.Comms:BroadcastTransaction(b)
     if VM.UI then VM.UI:RefreshAll() end
@@ -752,9 +792,11 @@ function Ledger:ClearPair(tx, now)
     local partner = tx.pairId and VM.db.ledger[tx.pairId]
     if partner and partner.pairId == tx.id then
         partner.voided, partner.pairId, partner.updatedAt = nil, nil, now
+        -- A manual unpair is final: automatic pairing must not pair these entries again
+        partner.noAutoPair = true
         VM.Comms:BroadcastTransaction(partner)
     end
-    tx.voided, tx.pairId = nil, nil
+    tx.voided, tx.pairId, tx.noAutoPair = nil, nil, true
 end
 
 function Ledger:UnpairTransaction(txID)
