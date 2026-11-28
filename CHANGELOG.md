@@ -24,11 +24,11 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Configurable Officer Ranks:** *Settings > Officer Ranks* lets the Guild Master and the guild's officer rank give officer functions (approve, withdraw, Ledger) to additional ranks, for example *Raid Leader* or *Officer Alt*. The choice is shared with all guild members. Only the Guild Master and the officer rank can change this setting and the bank tab rules.
 - **Resizable Window:** Drag the corner of the Vault Manager window to make it taller. The height is remembered.
 - **Guild Bank Reminder:** Officers get a short reminder of pending, approved and prepared requests when they open the Guild Bank. If auto-open is turned off, a small pop-up with an *Open Requests* button is shown instead.
-- **Prepared Requests with Officer Ownership:** Officers can now *Prepare* an approved request, which withdraws the exact items (splitting stacks into free bag slots when needed) or gold from the open Guild Bank and assigns the delivery to that officer. Officers are never asked to deliver another officer's prepared orders.
-- **Verified Guild Bank Withdrawals:** *Prepare* only marks a request as prepared (or fulfilled, for your own request) after the items have actually arrived in your bags or the gold in your purse. Failed withdrawals leave the request approved and explain why (daily withdrawal limit, missing permission, missing stock, no free bag slots).
+- **Prepared Requests with Officer Ownership:** Officers can now *Withdraw* an approved request, which withdraws the exact items (splitting stacks into free bag slots when needed) or gold from the open Guild Bank and assigns the delivery to that officer. Officers are never asked to deliver another officer's prepared orders.
+- **Verified Guild Bank Withdrawals:** *Withdraw* only marks a request as prepared (or fulfilled, for your own request) after the items have actually arrived in your bags or the gold in your purse. Failed withdrawals leave the request approved and explain why (daily withdrawal limit, missing permission, missing stock, no free bag slots).
 - **Write Off for Departed Officers:** Orders held by an officer who has left the guild can be written off and charged to that officer, or released back to *Approved*.
 - **Mail Side Panel:** Opening a mailbox shows your prepared orders with a *Fill Mail* button that fills in recipient, subject, items and Cash on Delivery or gold. It refuses to fill if Send Mail already holds attachments or gold. Sending the mail completes the request automatically.
-- **Trade Prompt:** Trading a member with a prepared order offers *Fill Trade*, which places the items or gold in the trade window and whispers the amount due in plain text. Only one gold request can be filled per trade. Completing the trade completes the request automatically.
+- **Trade Prompt:** Trading a member with a prepared order offers *Fill Trade* per order or *Fill All*, which places the items or gold in the trade window and whispers the amount due in plain text. Several gold requests can be delivered in one trade. Completing the trade completes the requests automatically.
 - **Relog Reminder:** After logging in, officers are reminded about prepared orders that are still waiting for delivery.
 - **Auto-Open at Guild Bank:** Vault Manager opens automatically at the Guild Bank (on *Requests* when orders are waiting, otherwise on *Vault & Requests*). This can be turned off in *Settings*.
 - **Gold Requests:** Members can request gold from the Guild Bank with an expense category (*Raid*, *Member* or *Tabs*).
@@ -67,7 +67,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - Fixed Vault Manager failing to start its Guild Bank, sync and delivery features on clients that do not know the old Guild Bank open/close events.
 - Vault Manager now detects an open Guild Bank on clients and bag addons that do not report it (no Guild Bank open event, hidden default Guild Bank window). Withdraw, Return and scanning no longer depend on that detection: they are attempted directly and checked afterwards.
 - Fixed Vault Manager closing again right after opening automatically at the Guild Bank.
-- Fixed *Prepare* doing nothing, and fixed requests being marked as fulfilled without the items or gold actually being withdrawn.
+- Fixed *Withdraw* (formerly *Prepare*) doing nothing, and fixed requests being marked as fulfilled without the items or gold actually being withdrawn.
 - Fixed a Guild Bank withdrawal by an officer with a different number of items being auto-matched to an approved request.
 - Fixed gold deposits and withdrawals only appearing in the *Ledger* after closing and reopening the Guild Bank.
 - Fixed deleted Ledger entries coming back after the next bank scan or from other guild members.
@@ -79,7 +79,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - Fixed Mail and Trade completing approved requests that were never withdrawn through Vault Manager.
 - Fixed several gold requests delivered together in one trade not being completed.
 - Fixed a member's own withdrawal being ignored for three days after a request for the same item was delivered to them.
-- Fixed items taken out by hand and then completed being charged twice; an item taken out and put back shortly after now cancels out automatically.
+- Fixed items taken out by hand and then completed being charged twice.
 - Fixed the *X* in the mail panel releasing an order while the items stayed in the officer's bags.
 - Fixed pressing Escape in Vault Manager also opening the game menu.
 - Fixed the minimap button sitting inside the minimap. It now sits on the outer edge like other addon buttons and follows the minimap's size and shape.
