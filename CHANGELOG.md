@@ -7,6 +7,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 ## [1.5.1] - Unreleased
 
 ### Fixed
+- Fixed vault items (gear, crafting reagents and more) moving to *Other* after receiving the vault from a guildmate. The category is no longer fixed while the item information is still loading, and each item keeps the category it had before the sync.
 - **Sync no longer floods the chat server:** Vault Manager now stays within the game's limit for addon messages. Before, a large sync (for example after a guild reset) could disconnect you from the chat server, make the game stutter, and guildmates missed updates. Requests and other important messages are sent before Ledger and vault data, and the window is redrawn less often while data is arriving.
 - Fixed members getting a burst of old *declined* and *delivered* messages after logging in. Only request changes from the last few minutes are announced.
 - Fixed requests from before a guild-wide reset coming back through syncing with other guild members.

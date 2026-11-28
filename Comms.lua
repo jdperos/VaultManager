@@ -780,7 +780,8 @@ function Comms:OnMessageReceived(msg, sender)
         local resolvedLink = ResolveReceivedItemLink(itemID, rawItemLink, itemName)
         local key = (itemID and itemID ~= 0) and itemID or itemName
         VM.db.inventory.tabs[tabIdx] = VM.db.inventory.tabs[tabIdx] or { name = "Tab " .. tabIdx, isPurchased = true, items = {} }
-        local syncItemType = (itemType ~= "") and itemType or nil
+        -- "Other" is a fallback for missing item data on the sender, not a real item type
+        local syncItemType = (itemType ~= "" and itemType ~= "Other") and itemType or nil
         local syncEquipSlot = (equipSlot ~= "") and equipSlot or nil
         if (not syncItemType or not syncEquipSlot) and GetItemInfo then
             local lookup = (rawItemLink ~= "") and rawItemLink or (itemID and itemID ~= 0 and itemID)

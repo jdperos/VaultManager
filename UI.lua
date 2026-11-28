@@ -2219,11 +2219,31 @@ local function IsGearTooltipLine(txt, trimmed)
     return false
 end
 
+-- Categories this client has worked out with complete item data, per item ID. A synced vault
+-- snapshot replaces all item entries, so this keeps the right category across syncs.
+local function KnownCategoryFor(numID)
+    local cats = VM.db and VM.db.itemCats
+    local c = cats and numID and cats[numID]
+    return (c and VALID_CACHED_CATEGORIES[c]) and c or nil
+end
+
 local function GetItemCategory(item)
     if not item then return "Other" end
 
-    if item.cachedCategory and VALID_CACHED_CATEGORIES[item.cachedCategory] then
+    -- "Other" is only trusted once the item info was actually loaded (it is also the fallback
+    -- for missing data, e.g. right after a sync)
+    if item.cachedCategory and VALID_CACHED_CATEGORIES[item.cachedCategory]
+        and (item.cachedCategory ~= "Other" or item.infoChecked) then
         return item.cachedCategory
+    end
+    do
+        local id = tonumber(item.itemID)
+        if (not id or id <= 0) and type(item.link) == "string" then id = tonumber(item.link:match("item:(%d+)")) end
+        local known = KnownCategoryFor(id)
+        if known then
+            item.cachedCategory = known
+            return known
+        end
     end
 
     local itemType = (item.itemType and item.itemType ~= "") and item.itemType or nil
@@ -2374,8 +2394,12 @@ local function GetItemCategory(item)
         category = "Other"
     end
 
-    if category ~= "Other" or numLines > 1 then
+    if item.infoChecked and (category ~= "Other" or numLines > 1) then
         item.cachedCategory = category
+        if numID and VM.db then
+            VM.db.itemCats = VM.db.itemCats or {}
+            VM.db.itemCats[numID] = category
+        end
     end
 
     return category

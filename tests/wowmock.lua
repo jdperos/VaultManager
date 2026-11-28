@@ -77,6 +77,7 @@ methods.IsMouseOver = function() return false end
 methods.GetChildren = function() end
 methods.GetCursorPosition = function() return 0 end
 methods.GetNumLines = function() return 0 end
+methods.NumLines = function() return M.tooltipLines or 0 end
 methods.GetObjectType = function(self) return self.__kind end
 methods.IsObjectType = function() return false end
 methods.GetFont = function() return "Fonts\\FRIZQT__.TTF", 12, "" end
