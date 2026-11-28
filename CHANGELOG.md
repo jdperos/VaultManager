@@ -4,7 +4,7 @@
 
 All notable changes to **Vault Manager** will be documented in this file.
 
-## [1.5.0] - Unreleased
+## [1.5.0] - 2026-11-28
 
 ### Added
 - **Officer Request Workflow:** Approved requests show the buttons *Withdraw*, *Fulfill*, *Complete*, *Return* and *Cancel*. Only the next step can be clicked; finished steps turn green and dim. *Withdraw* takes the items from the right bank tab automatically, *Fulfill* fills the open Mail or Trade window, *Complete* happens automatically when the mail is sent or the trade finishes, and *Return* puts the items or gold back in the Guild Bank and sets the request back to *Approved*.

@@ -3,8 +3,8 @@ _G.VaultManager = VM
 
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 7
--- Development build marker (the .toc version stays at the last release until in-game tests pass)
-VM.BUILD = "1.5.0-dev.19 (2026-11-28)"
+-- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
+VM.BUILD = nil
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -51,7 +51,7 @@ function VM:GetAddonVersion()
     local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
     local ver = getMeta and getMeta("VaultManager", "Version")
     if not ver or ver == "" then
-        ver = "1.4.3"
+        ver = "1.5.0"
     end
     ver = tostring(ver):gsub("^[vV]", ""):gsub("^%s*(.-)%s*$", "%1")
     return ver
@@ -1829,7 +1829,7 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
         local S = VM.BankScanner
         local p = function(k, v) print(string.format("  %s: |cffffff00%s|r", k, tostring(v))) end
         print("|cff00ccff[Vault Manager Diagnostics]|r")
-        p("Build", VM.BUILD)
+        p("Build", VM.BUILD or ("release " .. tostring(VM:GetAddonVersion())))
         p("Bank open (detected)", S and S:IsBankOpen())
         p("Bank open reason", S and S.bankOpenReason)
         p("Last bank activity (s ago)", S and S.lastBankActivityAt and string.format("%.1f", GetTime() - S.lastBankActivityAt) or "never")
@@ -2044,7 +2044,9 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
             VM.Ledger:CompactMonthlyHistory()
         end
 
-        print("|cff00ccff[Vault Manager]|r Loaded (build " .. tostring(VM.BUILD) .. "). Type |cffffff00/vm|r to open.")
+        if VM.BUILD then
+            print("|cff00ccff[Vault Manager]|r Loaded (build " .. tostring(VM.BUILD) .. "). Type |cffffff00/vm|r to open.")
+        end
     elseif event == "GUILD_ROSTER_UPDATE" then
         if not rosterUpdatePending then
             rosterUpdatePending = true
