@@ -59,3 +59,16 @@ VM.Comms.SendRaw = orig
 check("state flag 3 broadcast", sent and select(14, (function() local t = {} for p in (sent .. "|"):gmatch("([^|]*)|") do t[#t + 1] = p end return unpack(t) end)()) == "3")
 
 M.dumpErrors("final")
+
+-- 6) Tab purchase that also appears as a plain gold withdrawal is booked once
+local t0 = time() - 6 * 86400
+VM.db.ledger.TAB1 = { id = "TAB1", type = "OUT", player = "GUILD", rawSender = "Ke Rk", itemID = 0, itemLink = "GOLD", count = 1,
+    unitPriceAtTime = 1000000, timestamp = t0, updatedAt = t0, source = "TAB_PURCHASE", guildCategory = "TABS" }
+VM.db.ledger.DUP1 = { id = "DUP1", type = "OUT", player = "GUILD", rawSender = "Ke Rk", itemID = 0, itemLink = "GOLD", count = 1,
+    unitPriceAtTime = 1000000, timestamp = t0, updatedAt = t0, source = "BANK_MONEY_LOG" }
+VM.db.ledger.OTHER = { id = "OTHER", type = "OUT", player = "Mango Tidecaller", rawSender = "Mango Tidecaller", itemID = 0, itemLink = "GOLD", count = 1,
+    unitPriceAtTime = 1000000, timestamp = t0, updatedAt = t0, source = "BANK_MONEY_LOG" }
+VM.Ledger:MergeTabPurchaseDuplicates()
+check("tab purchase duplicate removed", VM.db.ledger.DUP1.deleted == true and not VM.db.ledger.TAB1.deleted)
+check("other member's withdrawal kept", not VM.db.ledger.OTHER.deleted)
+M.dumpErrors("tabdup")

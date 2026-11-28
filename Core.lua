@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 7
 -- Development build marker (the .toc version stays at the last release until in-game tests pass)
-VM.BUILD = "1.5.0-dev.17 (2026-11-28)"
+VM.BUILD = "1.5.0-dev.18 (2026-11-28)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -2017,6 +2017,14 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
         VM:SwitchGuildContext("PLAYER_LOGIN")
         if VM.Ledger and VM.Ledger.CleanupDuplicates then
             VM.Ledger:CleanupDuplicates()
+        end
+        -- Officers: book a tab purchase only once (also cleans up older double entries)
+        if C_Timer and C_Timer.After then
+            C_Timer.After(20, function()
+                if VM.db and VM.Ledger and VM.Ledger.MergeTabPurchaseDuplicates then
+                    pcall(function() VM.Ledger:MergeTabPurchaseDuplicates() end)
+                end
+            end)
         end
 
         if IsInGuild() then

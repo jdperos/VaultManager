@@ -279,6 +279,49 @@ function Ledger:RecordTabPurchase(copperAmount, buyerName, customTimestamp, tabN
     return tx
 end
 
+-- A Guild Bank tab purchase can also show up as a plain gold withdrawal (money log line of the buyer,
+-- or an older client's copy). Such a withdrawal of exactly the tab cost within 2h of a TAB_PURCHASE,
+-- booked on GUILD or on the buyer, is the same event: it is deleted (synced tombstone, so the bank log
+-- line counts as consumed and is not imported again).
+local TAB_DUP_SKIP_SOURCES = {
+    TAB_PURCHASE = true, GOLD_REQUEST = true, GUILD_EXPENSE = true, MANUAL = true, MANUAL_GOLD = true,
+    MANUAL_ASSIGN = true, MANUAL_ASSIGN_PAYMENT = true, PAYMENT = true, DEBT_WRITEOFF = true,
+    WRITE_OFF = true, TRANSFER = true,
+}
+function Ledger:MergeTabPurchaseDuplicates()
+    if not VM:IsOfficer() or not VM.db or not VM.db.ledger then return 0 end
+    local tabs = {}
+    for _, tx in pairs(VM.db.ledger) do
+        if tx.source == "TAB_PURCHASE" and not tx.deleted and tx.type == "OUT" then
+            tabs[#tabs + 1] = tx
+        end
+    end
+    if #tabs == 0 then return 0 end
+    local now, removed = time(), 0
+    for _, tab in ipairs(tabs) do
+        local amount = (tab.unitPriceAtTime or 0) * (tab.count or 1)
+        local buyer = VM:CanonicalActor(tab.rawSender or "")
+        for _, tx in pairs(VM.db.ledger) do
+            if tx ~= tab and not tx.deleted and not tx.voided and not tx.isDerived and tx.type == "OUT"
+                and (tx.itemID == 0 or tx.itemLink == "GOLD") and not TAB_DUP_SKIP_SOURCES[tx.source or ""]
+                and (tx.unitPriceAtTime or 0) * (tx.count or 1) == amount
+                and math.abs((tx.timestamp or 0) - (tab.timestamp or 0)) <= 7200 then
+                local p = VM:NormalizeName(tx.player)
+                local actor = VM:CanonicalActor(tx.rawSender or tx.player)
+                if p == "GUILD" or (buyer ~= "" and actor == buyer) then
+                    tx.deleted, tx.updatedAt = true, now
+                    VM.Comms:BroadcastTransaction(tx)
+                    removed = removed + 1
+                    VM:LogDebug("Removed duplicate of tab purchase: " .. tostring(tx.id))
+                    break
+                end
+            end
+        end
+    end
+    if removed > 0 and VM.UI then VM.UI:RefreshAll() end
+    return removed
+end
+
 -- Member payment received by an officer (Mail CoD / Trade / manual) credited to the payer at delivery.
 -- tx.officer is the holder of the gold; their later Guild Bank deposit is booked as TRANSFER.
 function Ledger:RecordPayment(payerName, copperAmount, holderName, method, note, fulfillmentId)

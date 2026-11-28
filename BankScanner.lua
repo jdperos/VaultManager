@@ -749,6 +749,12 @@ function Scanner:RunFullScanPass(isFinal)
     local ok3, res3 = pcall(function() return self:ScanMoneyLogs() end)
     if ok3 then moneyAdded = res3 or 0 else VM:LogDebug("ScanMoneyLogs error: " .. tostring(res3)) end
 
+    -- A tab purchase that also appears as a plain gold withdrawal is booked only once
+    if VM.Ledger and VM.Ledger.MergeTabPurchaseDuplicates then
+        local okT, errT = pcall(function() return VM.Ledger:MergeTabPurchaseDuplicates() end)
+        if not okT then VM:LogDebug("MergeTabPurchaseDuplicates error: " .. tostring(errT)) end
+    end
+
     -- Withdrawn items that came back are paired automatically, however long ago they were taken
     if VM.Ledger and VM.Ledger.AutoPairReturns then
         local okP, errP = pcall(function() return VM.Ledger:AutoPairReturns() end)
