@@ -2,9 +2,9 @@ local ADDON_NAME, VM = ...
 _G.VaultManager = VM
 
 VM.PREFIX = "VMGR_V1"
-VM.VERSION = 7
+VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.1-dev.6 (2026-11-28)"
+VM.BUILD = "1.5.1-dev.7 (2026-11-28)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -80,6 +80,92 @@ function VM:CompareVersions(v1, v2)
         return (pat1 > pat2) and 1 or -1
     end
     return 0
+end
+
+--------------------------------------------------------------------------------
+-- Performance probe (/vm perf): time spent in Vault Manager's heavy functions, and whether frame
+-- hitches happened while Vault Manager was busy.
+--------------------------------------------------------------------------------
+VM.perf = { stats = {}, depth = 0, frameMs = 0, lastFrameMs = 0, hitches = 0, vmHitches = 0, maxFrameMs = 0, since = 0 }
+local function PerfNow()
+    if debugprofilestop then return debugprofilestop() end
+    return (GetTime and GetTime() or 0) * 1000
+end
+
+function VM:PerfWrap(obj, method, label)
+    if type(obj) ~= "table" or type(obj[method]) ~= "function" or obj["__perf_" .. method] then return end
+    local orig = obj[method]
+    local st = { calls = 0, total = 0, max = 0 }
+    VM.perf.stats[label] = st
+    obj["__perf_" .. method] = true
+    local function finish(t0, ...)
+        local dt = PerfNow() - t0
+        local P = VM.perf
+        P.depth = P.depth - 1
+        st.calls = st.calls + 1
+        st.total = st.total + dt
+        if dt > st.max then st.max = dt end
+        if P.depth == 0 then P.frameMs = P.frameMs + dt end
+        return ...
+    end
+    obj[method] = function(...)
+        VM.perf.depth = VM.perf.depth + 1
+        return finish(PerfNow(), orig(...))
+    end
+end
+
+function VM:InstallPerfProbes()
+    if self.perfInstalled then return end
+    self.perfInstalled = true
+    self.perf.since = time()
+    local probes = {
+        { self.UI, "RefreshInventory", "UI: Vault tab" }, { self.UI, "RefreshRequests", "UI: Requests tab" },
+        { self.UI, "RefreshLedger", "UI: Ledger tab" }, { self.UI, "RefreshRanking", "UI: Ranking tab" },
+        { self.UI, "RefreshRoster", "UI: Roster tab" }, { self.UI, "RefreshSettings", "UI: Settings tab" },
+        { self.Comms, "OnMessageReceived", "Sync: incoming message" },
+        { self.BankScanner, "ScanBank", "Bank: scan items" }, { self.BankScanner, "ScanLogs", "Bank: item log" },
+        { self.BankScanner, "ScanMoneyLogs", "Bank: money log" },
+        { self.Ledger, "GetAggregatedByMain", "Ledger: totals" }, { self.Ledger, "AutoPairReturns", "Ledger: auto-pair" },
+        { self.Ledger, "CleanupDuplicates", "Ledger: duplicates" }, { self.Ledger, "GetPaymentCustody", "Ledger: payments" },
+        { self.Minimap, "UpdateBadge", "Minimap badge" },
+    }
+    for _, p in ipairs(probes) do self:PerfWrap(p[1], p[2], p[3]) end
+    -- Frame hitches: a frame over 100ms, and how much of the previous frame Vault Manager used
+    local f = CreateFrame("Frame")
+    f:SetScript("OnUpdate", function(_, elapsed)
+        local P = VM.perf
+        if elapsed > 0.1 then
+            P.hitches = P.hitches + 1
+            if P.frameMs > 30 then P.vmHitches = P.vmHitches + 1 end
+        end
+        if P.frameMs > P.maxFrameMs then P.maxFrameMs = P.frameMs end
+        P.lastFrameMs = P.frameMs
+        P.frameMs = 0
+    end)
+end
+
+function VM:PrintPerf()
+    local P = self.perf
+    local mins = math.max(1, math.floor((time() - (P.since or time())) / 60))
+    print(string.format("|cff00ccff[Vault Manager Performance]|r last %d min", mins))
+    print(string.format("  Frame hitches over 100ms: |cffffff00%d|r, with Vault Manager busy (>30ms): |cffffff00%d|r, most VM time in one frame: |cffffff00%.0fms|r",
+        P.hitches, P.vmHitches, P.maxFrameMs))
+    local rows = {}
+    for label, st in pairs(P.stats) do
+        if st.calls > 0 then rows[#rows + 1] = { label = label, st = st } end
+    end
+    table.sort(rows, function(a, b) return a.st.total > b.st.total end)
+    for i = 1, math.min(10, #rows) do
+        local st = rows[i].st
+        print(string.format("  %s: %d calls, %.0fms total, avg %.1fms, max %.0fms", rows[i].label, st.calls, st.total, st.total / st.calls, st.max))
+    end
+    if #rows == 0 then print("  No measurements yet.") end
+end
+
+function VM:ResetPerf()
+    local P = self.perf
+    for _, st in pairs(P.stats) do st.calls, st.total, st.max = 0, 0, 0 end
+    P.hitches, P.vmHitches, P.maxFrameMs, P.since = 0, 0, 0, time()
 end
 
 function VM:IsNewerVersion(remoteVer, localVer)
@@ -1852,6 +1938,13 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
         if VM.Ledger and VM.Ledger.GetHeldCash then
             p("Held member payments", VM:FormatMoneyPlain(VM.Ledger:GetHeldCash(VM:GetPlayerName())))
         end
+    elseif cmd == "perf" then
+        if (args[2] or ""):lower() == "reset" then
+            VM:ResetPerf()
+            print("|cff00ccff[Vault Manager]|r Performance counters reset.")
+        else
+            VM:PrintPerf()
+        end
     elseif cmd == "debug" then
         print("|cff00ccff[Vault Manager Debug Log (last 15)]|r")
         local startIdx = math.max(1, #VM.debugLog - 14)
@@ -2047,6 +2140,7 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
         VM.Comms:Init()
         VM.Fulfillment:Init()
         VM.UI:Init()
+        pcall(function() VM:InstallPerfProbes() end)
 
         if VM.Ledger and VM.Ledger.CompactMonthlyHistory then
             VM.Ledger:CompactMonthlyHistory()

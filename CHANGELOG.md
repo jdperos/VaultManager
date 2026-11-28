@@ -7,6 +7,8 @@ All notable changes to **Vault Manager** will be documented in this file.
 ## [1.5.1] - Unreleased
 
 ### Added
+- **Members & Versions:** *Settings > Sync & Diagnostics > Members & Versions* lists the guild members running Vault Manager, their version, and whether their data was up to date, behind, or missed a guild reset. Members who were already online when you log in now answer with their version.
+- `/vm perf` shows how much time Vault Manager spends on its heavy tasks and whether frame hitches happened while it was busy (`/vm perf reset` starts over).
 - **Where the payment is:** Delivered requests show *Paid … — held by <officer>* until that officer deposits the gold in the Guild Bank, then *Paid … — deposited*. Officers see at the top of *Requests* how much member gold each officer still holds (red after 3 days).
 - **Deposit reminder:** An officer who holds member payments is reminded when opening the Guild Bank and can deposit the amount with one click.
 

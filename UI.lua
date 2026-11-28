@@ -775,6 +775,39 @@ local TAB_HELP = {
 }
 
 local tabHelpFrame
+-- Members & Versions: who runs Vault Manager, which version, and whether their data was current
+function UI:ShowSyncStatus()
+    local list = (VM.Comms and VM.Comms.GetPeerStatusList) and VM.Comms:GetPeerStatusList() or {}
+    local lines = {}
+    local myBuild = VM.BUILD and (" |cffffaa00" .. (VM.BUILD:match("^(%S+)") or "") .. "|r") or ""
+    table.insert(lines, string.format("You: |cffffffffv%s|r%s\n", VM:GetAddonVersion(), myBuild))
+    if #list == 0 then
+        table.insert(lines, "|cff999999No other members with Vault Manager seen yet this session.|r")
+    end
+    local VS = { older = "|cffff8844older version|r", newer = "|cff26a6f2newer version|r", same = "|cff44dd77same version|r" }
+    local DS = {
+        reset = "|cffff5555missed the guild reset|r",
+        behind = "|cffffaa00data behind yours|r",
+        ahead = "|cff26a6f2has data you do not have yet|r",
+        current = "|cff44dd77data up to date|r",
+    }
+    for i, p in ipairs(list) do
+        if i > 14 then
+            table.insert(lines, string.format("|cff999999+%d more|r", #list - 14))
+            break
+        end
+        local ver = (p.addon and p.addon ~= "") and ("v" .. p.addon) or "unknown"
+        if p.build then ver = ver .. " |cffffaa00" .. p.build .. "|r" end
+        local mins = math.floor((time() - (p.at or time())) / 60)
+        table.insert(lines, string.format("%s  —  %s (%s)  —  %s  |cff777777(%dm ago)|r",
+            VM:ColorizeName(p.name), ver, VS[p.versionState] or "", DS[p.dataState] or "", mins))
+    end
+    table.insert(lines, "\n|cff999999Members report their version when they log in or change zone, and members on 1.5.1 or newer also answer when you log in. Members on older versions only show up after they log in. \"Data behind\" means they were missing some of your changes when they last reported; syncing usually catches them up within a few minutes.|r")
+    TAB_HELP.SYNC = { title = "Members & Versions", body = table.concat(lines, "\n") }
+    if tabHelpFrame and tabHelpFrame:IsShown() and tabHelpFrame.key == "SYNC" then tabHelpFrame:Hide() end
+    self:ShowTabHelp("SYNC")
+end
+
 function UI:ShowTabHelp(key)
     local help = TAB_HELP[key]
     if not help then return end
@@ -4970,6 +5003,10 @@ function UI:BuildSettingsPanel(panel)
     panel.diagInfo = diagInfo
     local requestSyncBtn = CreateModernButton(mem, 140, 24, "Request Guild Sync", THEME.accent)
     requestSyncBtn:SetPoint("TOPRIGHT", -10, -180)
+    local versionsBtn = CreateModernButton(mem, 140, 24, "Members & Versions", THEME.accent)
+    versionsBtn:SetPoint("TOPRIGHT", requestSyncBtn, "BOTTOMRIGHT", 0, -4)
+    versionsBtn:SetScript("OnClick", function() UI:ShowSyncStatus() end)
+    AttachHelp(versionsBtn, "Shows which guild members run Vault Manager, which version, and whether their data was up to date when they last reported.")
     requestSyncBtn:SetScript("OnClick", function()
         if VM.Comms and VM.Comms.RequestManualSync then
             local ok, waitSec = VM.Comms:RequestManualSync()
@@ -5214,7 +5251,7 @@ function UI:RefreshSettings()
             local names = {}
             for i = 1, math.min(3, #outdated) do names[i] = outdated[i] end
             if #outdated > 3 then table.insert(names, string.format("+%d more", #outdated - 3)) end
-            syncLine = string.format("Sync: %d member(s) seen recently, |cffff8844%d on an older version (%s) — their data may not sync fully until they update|r",
+            syncLine = string.format("Sync: %d member(s) seen recently, |cffff8844%d on an older version (%s) — see Members & Versions|r",
                 seen, #outdated, table.concat(names, ", "))
         end
         panel.diagInfo:SetText(string.format("Version: |cffffffffv%s|r (build %s)  |  Guild: |cffffffff%s|r  |  Last bank scan: |cffffffff%s|r (%s)\n%s",

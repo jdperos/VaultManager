@@ -182,19 +182,83 @@ end
 
 -- Members seen with Vault Manager in the last 3 hours, and those whose sync protocol is older than ours
 -- (they cannot read all of our data and should update)
-function Comms:GetPeerCompatibility()
-    local seen, outdated = 0, {}
+-- Members with Vault Manager seen in the last 3 hours (from HELLO and VER), with their version and
+-- how their data compared to ours when they last reported it.
+-- versionState: "older" / "newer" / "same"; dataState: "reset" (missed a guild reset), "behind",
+-- "ahead" (they have something we do not), "current".
+function Comms:GetPeerStatusList()
+    local list = {}
     local cutoff = time() - 3 * 3600
+    local myVer = VM:GetAddonVersion()
+    local myEpoch = (VM.db and VM.db.dbEpoch) or 1
+    local myInv = (VM.db and VM.db.inventory and VM.db.inventory.lastScan) or 0
+    local myReq = self:GetMaxTimestamp(VM.db and VM.db.requests, "updatedAt")
+    local myTx = self:GetMaxTimestamp(VM.db and VM.db.ledger, "updatedAt")
     for name, info in pairs(Comms.peerVersions or {}) do
         if (info.at or 0) >= cutoff then
-            seen = seen + 1
-            if (tonumber(info.proto) or 0) < (VM.VERSION or 0) then
-                table.insert(outdated, name)
+            local vs = "same"
+            local cmp = (info.addon and info.addon ~= "") and VM:CompareVersions(info.addon, myVer) or 0
+            if (tonumber(info.proto) or 0) < (VM.VERSION or 0) or cmp < 0 then
+                vs = "older"
+            elseif (tonumber(info.proto) or 0) > (VM.VERSION or 0) or cmp > 0 then
+                vs = "newer"
             end
+            local ds = "current"
+            if (info.epoch or myEpoch) < myEpoch then
+                ds = "reset"
+            elseif info.txTs then
+                local behind = (info.txTs < myTx) or ((info.reqTs or myReq) < myReq) or ((info.invTs or myInv) < myInv)
+                local ahead = (info.txTs > myTx) or ((info.reqTs or 0) > myReq) or ((info.invTs or 0) > myInv)
+                ds = behind and "behind" or (ahead and "ahead" or "current")
+            end
+            list[#list + 1] = { name = name, addon = info.addon, build = info.build, proto = info.proto,
+                at = info.at, versionState = vs, dataState = ds }
         end
     end
-    table.sort(outdated)
-    return seen, outdated
+    table.sort(list, function(a, b) return a.name < b.name end)
+    return list
+end
+
+function Comms:GetPeerCompatibility()
+    local list = self:GetPeerStatusList()
+    local outdated = {}
+    for _, p in ipairs(list) do
+        if p.versionState == "older" then table.insert(outdated, p.name) end
+    end
+    return #list, outdated
+end
+
+local function RememberPeer(sender, fields)
+    Comms.peerVersions = Comms.peerVersions or {}
+    local p = Comms.peerVersions[sender] or {}
+    for k, v in pairs(fields) do p[k] = v end
+    p.at = time()
+    Comms.peerVersions[sender] = p
+end
+
+-- Answer a peer's HELLO with our version (once per peer per 10 min, random delay so a login does
+-- not trigger a burst). VER never triggers data syncing; older clients ignore it.
+local verReplied = {}
+local function ScheduleVersionReply(sender)
+    local nowGT = GetTime and GetTime() or 0
+    if verReplied[sender] and (nowGT - verReplied[sender]) < 600 then return end
+    verReplied[sender] = nowGT
+    if C_Timer and C_Timer.After then
+        C_Timer.After(2 + math.random() * 10, function() Comms:SendVersion() end)
+    end
+end
+
+function Comms:SendVersion()
+    if VM.isUnguilded or not VM.db or not IsInGuild() then return end
+    local nowGT = GetTime and GetTime() or 0
+    -- Several peers logging in close together share one reply
+    if (nowGT - (self.lastVersionSentAt or -100)) < 10 then return end
+    self.lastVersionSentAt = nowGT
+    self:SendRaw(string.format("VER|%d|%d|%s|%s|%d|%d|%d",
+        VM.VERSION, VM.db.dbEpoch or 1, EscapeStr(VM:GetAddonVersion()), EscapeStr(VM.BUILD and (VM.BUILD:match("^(%S+)") or "") or ""),
+        math.floor((VM.db.inventory and VM.db.inventory.lastScan) or 0),
+        math.floor(self:GetMaxTimestamp(VM.db.requests, "updatedAt") or 0),
+        math.floor(self:GetMaxTimestamp(VM.db.ledger, "updatedAt") or 0)))
 end
 
 function Comms:GetSyncButtonStatus()
@@ -364,8 +428,9 @@ function Comms:SendHello()
     local ruleTs = self:GetRulesMaxTimestamp(VM.db.tabRules)
     local txTs = self:GetMaxTimestamp(VM.db.ledger, "updatedAt")
     local addonVer = VM:GetAddonVersion()
-    self:SendRaw(string.format("HELLO|%d|%d|%d|%d|%d|%d|%d|%s",
-        VM.VERSION, epoch, invTs, reqTs, mainTs, ruleTs, txTs, EscapeStr(addonVer)))
+    local build = VM.BUILD and (VM.BUILD:match("^(%S+)") or "") or ""
+    self:SendRaw(string.format("HELLO|%d|%d|%d|%d|%d|%d|%d|%s|%s",
+        VM.VERSION, epoch, invTs, reqTs, mainTs, ruleTs, txTs, EscapeStr(addonVer), EscapeStr(build)))
 end
 
 -- Peers' data epochs (from HELLO); messages from clients still on an older epoch are ignored so
@@ -496,6 +561,24 @@ function Comms:OnMessageReceived(msg, sender)
     local fromOfficer = VM:IsOfficerName(sender)
     local nowGT = GetTime and GetTime() or 0
 
+    if cmd == "VER" then
+        RememberPeer(sender, {
+            proto = tonumber(parts[2]) or 0,
+            epoch = tonumber(parts[3]) or 1,
+            addon = UnescapeStr(parts[4] or ""),
+            build = (parts[5] and parts[5] ~= "") and UnescapeStr(parts[5]) or nil,
+            invTs = tonumber(parts[6]) or 0,
+            reqTs = tonumber(parts[7]) or 0,
+            txTs = tonumber(parts[8]) or 0,
+        })
+        local peerVer = UnescapeStr(parts[4] or "")
+        if peerVer ~= "" and VM:IsNewerVersion(peerVer, VM:GetAddonVersion()) then
+            VM.newerVersionAvailable = true
+        end
+        ScheduleUIRefresh()
+        return
+    end
+
     if cmd == "EPOCH" then
         -- Accepted only from an admin-rank sender (server-verified) and approved by the Guild Master
         local peerEpoch = tonumber(parts[2]) or 1
@@ -585,6 +668,11 @@ function Comms:OnMessageReceived(msg, sender)
 
         peerEpochs[sender] = peerEpoch
         if peerEpoch > (Comms.maxSeenEpoch or 0) then Comms.maxSeenEpoch = peerEpoch end
+        -- Remember which version each member runs and how current their data is (Settings > Members & Versions)
+        RememberPeer(sender, { proto = peerVersion, addon = peerAddonVer, epoch = peerEpoch,
+            build = (#parts >= 10 and parts[10] ~= "") and UnescapeStr(parts[10]) or nil,
+            invTs = peerInvTs, reqTs = peerReqTs, txTs = peerTxTs })
+        ScheduleVersionReply(sender)
         local myEpoch = VM.db.dbEpoch or 1
         if peerEpoch < myEpoch then
             -- Peer missed a reset: admins re-announce the GM-approved epoch so it can catch up
@@ -603,10 +691,6 @@ function Comms:OnMessageReceived(msg, sender)
             lastResetRelayAt = GetTime()
             self:BroadcastResetRequest()
         end
-
-        -- Remember which version each member runs (shown as sync compatibility in Settings)
-        Comms.peerVersions = Comms.peerVersions or {}
-        Comms.peerVersions[sender] = { proto = peerVersion, addon = peerAddonVer, at = time() }
 
         local hasNewerAddon = peerAddonVer and (peerAddonVer ~= "") and VM:IsNewerVersion(peerAddonVer, VM:GetAddonVersion())
         local hasNewerProto = (peerVersion > VM.VERSION)
@@ -715,6 +799,69 @@ function Comms:OnMessageReceived(msg, sender)
             MarkDataReceived()
             ScheduleUIRefresh()
         end
+
+    elseif cmd == "INV_DELTA" then
+        local base = tonumber(parts[2]) or 0
+        local newTs = tonumber(parts[3]) or 0
+        local scanBy = UnescapeStr(parts[4] or "")
+        local gold = tonumber(parts[5]) or 0
+        local tabIdx = tonumber(parts[6]) or 0
+        local keyStr = UnescapeStr(parts[7] or "")
+        local count = tonumber(parts[8]) or 0
+        local inv = VM.db.inventory
+        if not inv or base == 0 or newTs == 0 then return end
+        if newTs >= recentPeerBroadcasts.invScan then
+            recentPeerBroadcasts.invScan = newTs
+            recentPeerBroadcasts.invAt = nowGT
+        end
+        if inv.lastScan == base then
+            inv.lastScan, inv.lastScanTime = newTs, newTs
+            inv.lastScanBy, inv.scannedBy = scanBy, scanBy
+            inv.lastSyncedFrom = sender
+            inv.deltaBase = base
+            if gold > 0 then inv.gold = gold end
+        elseif not (inv.lastScan == newTs and inv.deltaBase == base) then
+            -- Built on a snapshot this client does not have: wait for the full snapshot via HELLO sync
+            if newTs > (inv.lastScan or 0) then
+                self.peerHasNewerData = true
+                self.peerNewerSetAt = nowGT
+            end
+            return
+        end
+        if tabIdx > 0 and keyStr ~= "" then
+            inv.tabs = inv.tabs or {}
+            local tab = inv.tabs[tabIdx]
+            if not tab then
+                tab = { name = "Tab " .. tabIdx, isPurchased = true, items = {} }
+                inv.tabs[tabIdx] = tab
+            end
+            tab.items = tab.items or {}
+            local key = tonumber(keyStr) or keyStr
+            if count <= 0 then
+                tab.items[key] = nil
+            else
+                local itemID = tonumber(keyStr) or 0
+                local it = tab.items[key]
+                if not it then
+                    local link = ResolveReceivedItemLink(itemID, "", UnescapeStr(parts[9] or ""))
+                    it = { itemID = itemID, link = link, itemLink = link }
+                    tab.items[key] = it
+                end
+                it.count = count
+                local nm = UnescapeStr(parts[9] or "")
+                if nm ~= "" then it.name = nm end
+                local icon = UnescapeStr(parts[10] or "")
+                if icon ~= "" then it.icon = icon end
+                local ah = tonumber(parts[11]) or 0
+                if ah > 0 then it.ahPrice = ah end
+                local iType = UnescapeStr(parts[12] or "")
+                if iType ~= "" and iType ~= "Other" and not it.itemType then it.itemType = iType end
+                local eq = UnescapeStr(parts[13] or "")
+                if eq ~= "" and not it.equipSlot then it.equipSlot = eq end
+            end
+        end
+        MarkDataReceived()
+        ScheduleUIRefresh()
 
     elseif cmd == "INV_TAB" then
         local scanTime = tonumber(parts[2]) or 0
@@ -1232,9 +1379,46 @@ function Comms:BroadcastInventoryGold()
     self:SendRaw(string.format("INV_GOLD|%d|%d", math.floor(inv.lastScan), math.floor(tonumber(inv.gold) or 0)))
 end
 
-function Comms:BroadcastInventory()
+-- Peers seen in the last 3 hours all understand INV_DELTA (protocol 8+)
+function Comms:PeersSupportDelta()
+    local cutoff = time() - 3 * 3600
+    for _, info in pairs(Comms.peerVersions or {}) do
+        if (info.at or 0) >= cutoff and (tonumber(info.proto) or 0) < 8 then return false end
+    end
+    return true
+end
+
+local DELTA_MAX_CHANGES = 20
+
+-- Only the items that changed since the previous snapshot (base). Receivers that show exactly the
+-- base snapshot apply it; everyone else gets the full snapshot through the normal HELLO sync.
+function Comms:BroadcastInventoryDelta(delta)
+    local inv = VM.db.inventory
+    local scanBy = inv.lastScanBy or inv.scannedBy or UnitName("player") or ""
+    local gold = math.floor(tonumber(inv.gold) or 0)
+    if #delta.changes == 0 then
+        self:SendRaw(string.format("INV_DELTA|%d|%d|%s|%d|0|0|0||||||", math.floor(delta.base), math.floor(inv.lastScan), EscapeStr(scanBy), gold))
+        return
+    end
+    for _, ch in ipairs(delta.changes) do
+        local it = ch.item or {}
+        local itemIDNum = math.floor(tonumber(it.itemID) or 0)
+        local keyStr = (itemIDNum > 0) and tostring(itemIDNum) or tostring(ch.key)
+        self:SendRaw(string.format("INV_DELTA|%d|%d|%s|%d|%d|%s|%d|%s|%s|%d|%s|%s",
+            math.floor(delta.base), math.floor(inv.lastScan), EscapeStr(scanBy), gold,
+            tonumber(ch.tab) or 1, EscapeStr(keyStr), ch.removed and 0 or math.floor(tonumber(it.count) or 1),
+            EscapeStr(it.name or ""), EscapeStr(it.icon or ""), math.floor(tonumber(it.ahPrice) or 0),
+            EscapeStr(it.itemType or ""), EscapeStr(it.equipSlot or "")))
+    end
+end
+
+function Comms:BroadcastInventory(delta)
     local inv = VM.db.inventory
     if not inv or not inv.lastScan or inv.lastScan == 0 then return end
+    if delta and delta.base and delta.base > 0 and #delta.changes <= DELTA_MAX_CHANGES and self:PeersSupportDelta() then
+        self:BroadcastInventoryDelta(delta)
+        return
+    end
     -- A newer snapshot supersedes any inventory messages still waiting in the queue
     if #MSG_QUEUE_LOW > 0 then
         MSG_QUEUE_LOW = {}

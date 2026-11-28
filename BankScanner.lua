@@ -968,25 +968,30 @@ function Scanner:ScanBank()
         end
     end
 
-    -- Content signature: unchanged contents => no new inventory snapshot / broadcast (prevents queue floods)
-    local sigParts = { tostring(numTabs) }
-    for tab = 1, maxTabs do
-        local t = newTabs[tab]
-        if t then
-            table.insert(sigParts, string.format("#%d:%s:%s", tab, tostring(t.name), t.isPurchased and "1" or "0"))
-            local keys = {}
-            for k in pairs(t.items or {}) do table.insert(keys, tostring(k)) end
-            table.sort(keys)
-            for _, k in ipairs(keys) do
-                local it = t.items[k] or t.items[tonumber(k) or k]
-                table.insert(sigParts, k .. "=" .. tostring(it and it.count or 0))
+    -- Content signature: unchanged contents => no new inventory snapshot / broadcast (prevents queue floods).
+    -- Compared with what this client currently shows, also when that came from a guildmate's sync.
+    local function ContentSig(tabs, nTabs)
+        local sigParts = { tostring(nTabs) }
+        for tab = 1, math.max(maxTabs, nTabs or 0) do
+            local t = tabs and tabs[tab]
+            if t then
+                table.insert(sigParts, string.format("#%d:%s:%s", tab, tostring(t.name), (t.isPurchased ~= false) and "1" or "0"))
+                local keys = {}
+                for k in pairs(t.items or {}) do table.insert(keys, tostring(k)) end
+                table.sort(keys)
+                for _, k in ipairs(keys) do
+                    local it = t.items[k] or t.items[tonumber(k) or k]
+                    table.insert(sigParts, k .. "=" .. tostring(it and it.count or 0))
+                end
             end
         end
+        return table.concat(sigParts, "|")
     end
-    local contentSig = table.concat(sigParts, "|")
+    local contentSig = ContentSig(newTabs, numTabs)
 
     local inv = VM.db.inventory
-    if inv and inv.contentSig == contentSig and (inv.lastScan or 0) > 0 and inv.tabs and next(inv.tabs) then
+    local currentSig = (inv and inv.tabs and next(inv.tabs)) and ContentSig(inv.tabs, inv.numTabs or numTabs) or nil
+    if inv and currentSig == contentSig and (inv.lastScan or 0) > 0 then
         if bankMoney > 0 and inv.gold ~= bankMoney then
             inv.gold = bankMoney
             if VM.Comms and VM.Comms.BroadcastInventoryGold then
@@ -997,7 +1002,49 @@ function Scanner:ScanBank()
         return uniqueItemsCount
     end
 
+    -- Item-level changes against what this client shows now (sent as a small delta when possible)
+    local delta = nil
+    if inv and (inv.lastScan or 0) > 0 and inv.tabs and next(inv.tabs) and (inv.numTabs or numTabs) == numTabs then
+        local sameTabs = true
+        for tab = 1, maxTabs do
+            local a, b = inv.tabs[tab], newTabs[tab]
+            if (a == nil) ~= (b == nil) or (a and b and (tostring(a.name) ~= tostring(b.name)
+                or (a.isPurchased ~= false) ~= (b.isPurchased ~= false))) then
+                sameTabs = false
+                break
+            end
+        end
+        if sameTabs then
+            delta = { base = inv.lastScan, changes = {} }
+            for tab = 1, maxTabs do
+                local a, b = inv.tabs[tab], newTabs[tab]
+                if a and b then
+                    for k, it in pairs(b.items or {}) do
+                        local old = a.items and a.items[k]
+                        if not old or (old.count or 0) ~= (it.count or 0) then
+                            table.insert(delta.changes, { tab = tab, key = k, item = it })
+                        end
+                        -- Keep what this client already knows about the item (category, type)
+                        if old and old.itemID == it.itemID then
+                            it.itemType = it.itemType or old.itemType
+                            it.equipSlot = it.equipSlot or old.equipSlot
+                            it.cachedCategory = it.cachedCategory or old.cachedCategory
+                            it.infoChecked = it.infoChecked or old.infoChecked
+                        end
+                    end
+                    for k, old in pairs(a.items or {}) do
+                        if not (b.items and b.items[k]) then
+                            table.insert(delta.changes, { tab = tab, key = k, item = old, removed = true })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local serverTime = (GetServerTime and GetServerTime()) or time()
+    -- A snapshot is identified by its scan time: never reuse the previous one
+    if inv and (inv.lastScan or 0) >= serverTime then serverTime = inv.lastScan + 1 end
     local pName = UnitName("player") or VM:GetPlayerName()
     VM.db.inventory = {
         lastScan = serverTime,
@@ -1017,7 +1064,7 @@ function Scanner:ScanBank()
         VM.db.scanMetadata.scannedBy = pName
     end
 
-    VM.Comms:BroadcastInventory()
+    VM.Comms:BroadcastInventory(delta)
     if VM.UI then VM.UI:RefreshAll() end
     return uniqueItemsCount
 end
