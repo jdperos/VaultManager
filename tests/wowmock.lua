@@ -212,10 +212,12 @@ _G.PickupGuildBankItem = function(t, s)
         M.queueEvent("GUILDBANKBAGSLOTS_CHANGED", 0.3)
         return
     end
+    if M.bank.lockMoves and M.now < (M.bank.busyUntil or 0) then return end
     local it = M.bank.tabs[t][s]; if it then M.cursor = { id = it.id, count = it.count, gb = { t, s } } end
 end
 _G.SplitGuildBankItem = function(t, s, n)
     if not M.bank.open then return end
+    if M.bank.lockMoves and M.now < (M.bank.busyUntil or 0) then return end
     local it = M.bank.tabs[t][s]; if it then M.cursor = { id = it.id, count = n, gb = { t, s } } end
 end
 _G.GetCursorInfo = function() if M.cursor then return "item", M.cursor.id end end
@@ -228,9 +230,12 @@ local function bagPlace(bag, slot)
         local it = M.bank.tabs[t][s]
         it.count = it.count - c.count; if it.count <= 0 then M.bank.tabs[t][s] = nil end
         M.cursor = nil
-        M.pendingBag = { bag = bag, slot = slot, id = c.id, count = c.count }
+        local pend = { bag = bag, slot = slot, id = c.id, count = c.count }
+        M.pendingBag = pend
+        -- The real server keeps the Guild Bank locked until it confirmed the move
+        M.bank.busyUntil = M.now + (M.bank.lockMoves or 0)
         table.insert(M.bank.log[t], 1, { type = "withdraw", name = M.logName, link = M.items[c.id].link, count = c.count })
-        M.queueFn(function() M.bags[bag][slot] = { id = M.pendingBag.id, count = M.pendingBag.count }; M.fire("BAG_UPDATE", bag); M.fire("GUILDBANKBAGSLOTS_CHANGED") end, 0.3)
+        M.queueFn(function() M.bags[bag][slot] = { id = pend.id, count = pend.count }; M.fire("BAG_UPDATE", bag); M.fire("GUILDBANKBAGSLOTS_CHANGED") end, 0.3)
     end
 end
 _G.PickupContainerItem = function(bag, slot)

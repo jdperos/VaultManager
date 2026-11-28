@@ -1114,6 +1114,8 @@ end
 --------------------------------------------------------------------------------
 local WITHDRAW_VERIFY_TIMEOUT = 5
 local withdrawSession = nil
+-- Items of a request that already reached the bags in an earlier, partly failed attempt (local only)
+Fulfillment.partialWithdrawn = Fulfillment.partialWithdrawn or {}
 
 local function CountMatchingInBags(req)
     local total = 0
@@ -1181,11 +1183,14 @@ function Fulfillment:FailWithdraw(reason)
     end
 
     local detail = s.lastError and (" Server: " .. s.lastError) or ""
-    VM:Print(string.format("|cffff4444Prepare failed: %s%s Request stays APPROVED.|r", reason or "withdrawal was not confirmed.", detail))
+    VM:Print(string.format("|cffff4444Withdraw failed: %s%s Request stays APPROVED.|r", reason or "withdrawal was not confirmed.", detail))
     if gained > 0 then
         if s.kind == "ITEM" then
-            VM:Print(string.format("|cffffaa00%d of %d item(s) did arrive in your bags. Put them back or click Prepare again after the bank updates.|r",
-                gained, s.expected or 0))
+            -- Remember what already arrived, so the next Withdraw only takes the rest
+            local total = math.min(tonumber(req.count) or 1, (s.alreadyHave or 0) + gained)
+            self.partialWithdrawn[req.id] = total
+            VM:Print(string.format("|cffffaa00%d of %d item(s) are in your bags. Click Withdraw again to take the remaining %d.|r",
+                total, tonumber(req.count) or 1, math.max(0, (tonumber(req.count) or 1) - total)))
         else
             VM:Print(string.format("|cffffaa00%s arrived in your bags (expected %s).|r", VM:FormatMoney(gained), VM:FormatMoney(s.expected or 0)))
         end
@@ -1210,6 +1215,7 @@ function Fulfillment:CheckWithdrawVerification()
         local req = s.req
         local kind = s.kind
         EndWithdrawSession()
+        self.partialWithdrawn[req.id] = nil
         local live = VM.db.requests[req.id]
         if live and live.status == "APPROVED" then
             self:FinalizePreparedState(live, true)
@@ -1246,12 +1252,24 @@ function Fulfillment:ExecuteBankWithdrawSteps(req, tab, steps)
     local s = withdrawSession
     if not s then return end
 
-    local function RunStep(idx)
+    local taken = 0
+
+    local function RunStep(idx, tries)
         if withdrawSession ~= s then return end
+        tries = tries or 0
         local step = steps[idx]
         if not step then
             StartVerification(s, 0)
             return
+        end
+
+        -- The Guild Bank stays locked until the server confirmed the previous move: wait for the
+        -- previous stack to arrive in the bags (max ~3s) before picking up the next one
+        if idx > 1 and tries < 6 and CountMatchingInBags(req) < (s.before or 0) + taken then
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.5, function() RunStep(idx, tries + 1) end)
+                return
+            end
         end
 
         ClearCursor()
@@ -1265,7 +1283,12 @@ function Fulfillment:ExecuteBankWithdrawSteps(req, tab, steps)
             end
         end
         if GetCursorInfo and not GetCursorInfo() then
-            -- Nothing landed on the cursor: the bank is not reachable (closed/out of range) or the slot is locked
+            -- Nothing landed on the cursor: the bank is still busy with the previous move, the slot is
+            -- locked, or the bank is not reachable. Retry for a few seconds before giving up.
+            if tries < 12 and C_Timer and C_Timer.After then
+                C_Timer.After(0.5, function() RunStep(idx, tries + 1) end)
+                return
+            end
             Fulfillment:FailWithdraw("nothing could be picked up from the Guild Bank. Make sure the Guild Bank window is open and you are standing at the banker.")
             return
         end
@@ -1274,9 +1297,10 @@ function Fulfillment:ExecuteBankWithdrawSteps(req, tab, steps)
         if CursorHasItem and CursorHasItem() then
             ClearCursor()
         end
+        taken = taken + (step.takeCount or 0)
 
         if idx < #steps and C_Timer and C_Timer.After then
-            C_Timer.After(0.35, function() RunStep(idx + 1) end)
+            C_Timer.After(0.6, function() RunStep(idx + 1, 0) end)
         else
             RunStep(idx + 1)
         end
@@ -1323,9 +1347,20 @@ local function BeginPrepare(self, req)
         return
     end
 
-    -- Item Request
+    -- Item Request (minus what an earlier, partly failed attempt already put in the bags)
     local needed = tonumber(req.count) or 1
     local targetTab = tonumber(req.tab) or 1
+    local alreadyHave = math.min(tonumber(self.partialWithdrawn[req.id]) or 0, CountMatchingInBags(req), needed)
+    if alreadyHave > 0 and alreadyHave >= needed then
+        self.partialWithdrawn[req.id] = nil
+        self:FinalizePreparedState(req, true)
+        self:ConsolidateStacks(req)
+        return
+    end
+    needed = needed - alreadyHave
+    if alreadyHave > 0 then
+        VM:Print(string.format("%d of %d already in your bags — withdrawing the remaining %d.", alreadyHave, tonumber(req.count) or 1, needed))
+    end
 
     if GetGuildBankTabInfo then
         local _, _, isViewable, _, _, remaining = GetGuildBankTabInfo(targetTab)
@@ -1345,6 +1380,7 @@ local function BeginPrepare(self, req)
         kind = "ITEM",
         before = CountMatchingInBags(req),
         expected = needed,
+        alreadyHave = alreadyHave,
     }
     local session = withdrawSession
 
@@ -1470,7 +1506,7 @@ function Fulfillment:PrepareRequest(reqID)
         if not withdrawSession then
             -- A pre-check failed (stock, permissions, bag space): release the claim again
             self.prepareBusy = false
-            SetClaim(live, nil)
+            if live.status == "APPROVED" then SetClaim(live, nil) end
             if VM.UI then VM.UI:RefreshAll() end
         end
     end
