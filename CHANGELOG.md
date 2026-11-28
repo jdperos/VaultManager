@@ -17,6 +17,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Faster vault sync:** When only a few items changed, only those items are sent to guildmates instead of the whole vault, and an unchanged vault is not sent again at all. Members on older versions still receive the full vault.
 
 ### Fixed
+- **Less stuttering when guild members log in or out:** Looking up character names (especially first names only, as in the Guild Bank log) no longer searches the whole guild roster every time. Incoming sync messages and Ledger totals are processed many times faster.
 - Unnamed Guild Bank tabs are shown as *Tab 1* instead of *Tab 1: Tab 1*.
 - Fixed *Fill Trade* for a single order not reaching members with two-word names: the trade message now uses the full name (with first-name fallback) and includes older debt, like *Fill All*.
 - Fixed *Fill Trade* reporting items as missing from your bags when they were already in the trade window.

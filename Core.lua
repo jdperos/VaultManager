@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.1-dev.8 (2026-11-28)"
+VM.BUILD = "1.5.1-dev.9 (2026-11-28)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -266,42 +266,52 @@ function VM:GetHexForClassToken(token)
 end
 
 -- Generic name key resolver: exact match -> case-insensitive exact -> unambiguous first-word match
+-- Lookup index per name table (lowercase name -> key, first word -> key or false when ambiguous).
+-- Built once and reused for a few seconds: a linear scan per lookup made Ledger totals and every
+-- incoming sync message scan the whole roster for each entry (stutter when members log in).
+local nameIndexCache = setmetatable({}, { __mode = "k" })
+local NAME_INDEX_TTL = 5
+
+local function GetNameIndex(tbl)
+    local now = (GetTime and GetTime()) or 0
+    local idx = nameIndexCache[tbl]
+    if idx and (now - idx.at) < NAME_INDEX_TTL then return idx end
+    idx = { at = now, lower = {}, first = {} }
+    for k in pairs(tbl) do
+        if type(k) == "string" then
+            local kl = k:lower()
+            if idx.lower[kl] == nil then idx.lower[kl] = k end
+            local first = kl:match("^(%S+)%s+%S")
+            if first then
+                if idx.first[first] == nil then idx.first[first] = k else idx.first[first] = false end
+            end
+        end
+    end
+    nameIndexCache[tbl] = idx
+    return idx
+end
+
+function VM:InvalidateNameIndex()
+    nameIndexCache = setmetatable({}, { __mode = "k" })
+    self.canonicalCache = nil
+end
+
 function VM:ResolveNameKey(tbl, charName)
     if type(tbl) ~= "table" then return nil end
     local norm = self:NormalizeName(charName)
     if norm == "" or norm == "GUILD" or norm == "UNATTRIBUTED" then return nil end
     if tbl[norm] ~= nil then return norm end
 
+    local idx = GetNameIndex(tbl)
     local normLower = norm:lower()
-    for k in pairs(tbl) do
-        if type(k) == "string" and k:lower() == normLower then
-            return k
-        end
-    end
+    local k = idx.lower[normLower]
+    if k ~= nil and tbl[k] ~= nil then return k end
 
     -- First-word fallback (for servers with two-word character names where logs only record the first name)
     if not norm:find("%s") then
-        local prefix = normLower .. " "
-        local prefixLen = #prefix
-        local matchedKey = nil
-        local matchCount = 0
-        for k in pairs(tbl) do
-            if type(k) == "string" then
-                local kl = k:lower()
-                if #kl > prefixLen and kl:sub(1, prefixLen) == prefix then
-                    matchedKey = k
-                    matchCount = matchCount + 1
-                    if matchCount > 1 then
-                        return nil -- Ambiguous first name
-                    end
-                end
-            end
-        end
-        if matchCount == 1 then
-            return matchedKey
-        end
+        local fk = idx.first[normLower]
+        if fk and tbl[fk] ~= nil then return fk end
     end
-
     return nil
 end
 
@@ -448,14 +458,27 @@ end
 -- Canonical actor key for log deduplication: resolves first-word log/UnitName variants
 -- (e.g. "Thallock" vs "Thallock Dotcom") to the guild roster name when unambiguous.
 function VM:CanonicalActor(name)
-    local n = self:NormalizeActor(name)
-    if n == "UNATTRIBUTED" or n == "GUILD" then return n end
-    local cache = self.db and self.db.rosterCache
-    if cache and next(cache) then
-        local key = self:ResolveNameKey(cache, n)
-        if key then return key end
+    if name == nil then return self:NormalizeActor(name) end
+    -- Memoized per name until the roster changes (called for every Ledger entry in sync and scans)
+    local memo = self.canonicalCache
+    local now = (GetTime and GetTime()) or 0
+    if not memo or (now - memo.at) >= NAME_INDEX_TTL then
+        memo = { at = now, map = {} }
+        self.canonicalCache = memo
     end
-    return n
+    local hit = memo.map[name]
+    if hit then return hit end
+    local n = self:NormalizeActor(name)
+    local result = n
+    if n ~= "UNATTRIBUTED" and n ~= "GUILD" then
+        local cache = self.db and self.db.rosterCache
+        if cache and next(cache) then
+            local key = self:ResolveNameKey(cache, n)
+            if key then result = key end
+        end
+    end
+    memo.map[name] = result
+    return result
 end
 
 -- Loose character comparison: exact, case-insensitive, or first-word vs two-word name
@@ -746,6 +769,7 @@ function VM:UpdateRosterCache()
         end
         self.db.rosterCache = fresh
     end
+    self:InvalidateNameIndex()
     local pName = self:GetPlayerName()
     if pName ~= "" then
         self.db.memberClasses = self.db.memberClasses or {}
@@ -1978,6 +2002,7 @@ function VM:SwitchGuildContext(triggerEvent)
 
     VM.db = VaultManagerDB.guilds[guildKey]
     InitGuildSubTables(VM.db)
+    self:InvalidateNameIndex()
     self:ValidateTabRules()
     if self.Ledger and self.Ledger.CleanupDuplicates then
         self.Ledger:CleanupDuplicates()
