@@ -7,6 +7,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 ## [1.5.1] - Unreleased
 
 ### Fixed
+- **Sync no longer floods the chat server:** Vault Manager now stays within the game's limit for addon messages. Before, a large sync (for example after a guild reset) could disconnect you from the chat server, make the game stutter, and guildmates missed updates. Requests and other important messages are sent before Ledger and vault data, and the window is redrawn less often while data is arriving.
 - Fixed members getting a burst of old *declined* and *delivered* messages after logging in. Only request changes from the last few minutes are announced.
 - Fixed requests from before a guild-wide reset coming back through syncing with other guild members.
 

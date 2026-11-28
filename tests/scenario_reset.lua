@@ -20,7 +20,7 @@ recv("HELLO|7|50|0|0|0|0|0|1.4.3", "Mango")
 check("forged EPOCH / HELLO from member ignored", VM.db.dbEpoch == 1 and ledgerCount() > 0)
 
 -- 2) Officer (rank 1, not GM) requests -> nothing deleted yet, request broadcast
-VM:RequestGuildReset(); M.advance(2)
+VM:RequestGuildReset(); M.advance(20)
 check("officer request does not delete anything", ledgerCount() > 0 and VM.db.dbEpoch == 1)
 check("reset request broadcast", sentMatching("^RESETREQ|") ~= nil)
 local pending = VM:GetPendingReset()
@@ -59,7 +59,7 @@ check("GM reset epoch goes above epochs seen from old clients", VM.db.dbEpoch ==
 M.playerRank = 1; M.playerName = "Thallock"
 VM:RequestGuildReset(); local p2 = VM:GetPendingReset()
 M.playerRank = 0; M.playerName = "Boss"
-VM:DeclineGuildReset(p2.id); M.advance(1)
+VM:DeclineGuildReset(p2.id); M.advance(20)
 check("GM decline clears request and is broadcast", VM:GetPendingReset() == nil and sentMatching("^RESETDECLINE|") ~= nil)
 
 VM.UI:Toggle(); VM.UI:SelectTab(6); M.advance(1)

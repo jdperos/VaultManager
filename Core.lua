@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 7
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.1-dev.2 (2026-11-28)"
+VM.BUILD = "1.5.1-dev.3 (2026-11-28)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -1841,6 +1841,14 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
         p("Sync protocol", "v" .. tostring(VM.VERSION))
         p("Tabs / money log index", tostring(GetNumGuildBankTabs and GetNumGuildBankTabs()) .. " / " .. tostring((MAX_GUILDBANK_TABS or 8) + 1))
         p("Comms queue (high/low)", VM.Comms and VM.Comms.GetQueueSizes and string.format("%d/%d", VM.Comms:GetQueueSizes()) or "?")
+        if VM.Comms and VM.Comms.sendStats then
+            local st = VM.Comms.sendStats
+            local parts = {}
+            for cmd, n in pairs(st.byCmd) do parts[#parts + 1] = cmd .. " " .. n end
+            table.sort(parts)
+            local mins = (st.since > 0) and math.max(1, math.floor((time() - st.since) / 60)) or 0
+            p("Sync messages sent", string.format("%d in %d min (throttled %d): %s", st.sent, mins, st.throttled, table.concat(parts, ", ")))
+        end
         if VM.Ledger and VM.Ledger.GetHeldCash then
             p("Held member payments", VM:FormatMoneyPlain(VM.Ledger:GetHeldCash(VM:GetPlayerName())))
         end

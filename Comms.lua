@@ -2,16 +2,29 @@ local _, VM = ...
 VM.Comms = {}
 local Comms = VM.Comms
 
--- Two-level send queue: REQ/TX/RULE/MAIN/HELLO/EPOCH (high) always go before bulk inventory (low)
-local MSG_QUEUE = {}       -- high priority
-local MSG_QUEUE_LOW = {}   -- INV_META / INV_TAB / INV_ITEM / INV_GOLD
+-- Three-level send queue: control messages (REQ/HELLO/EPOCH/RULE/...) first, then ledger TX,
+-- then bulk inventory (INV_*)
+local MSG_QUEUE_URGENT = {} -- everything except TX and INV_*
+local MSG_QUEUE = {}        -- TX (ledger sync can be hundreds of messages)
+local MSG_QUEUE_LOW = {}    -- INV_META / INV_TAB / INV_ITEM / INV_GOLD
 local oversizeWarned = {}
-local THROTTLE_INTERVAL = 0.35
-local elapsedSinceSend = 0
+
+-- The game allows an addon a burst of about 10 messages and then about one per second; anything
+-- above that is dropped by the client, and sustained flooding disconnects the chat server.
+-- Token bucket: burst of 6, one new message per 1.1s, and a pause when the client reports throttling.
+local SEND_BURST = 6
+local SEND_REFILL = 1.1
+local THROTTLE_BACKOFF = 3
+local sendTokens = SEND_BURST
+local sendBlockedUntil = 0
+Comms.sendStats = { sent = 0, throttled = 0, byCmd = {}, since = 0 }
 
 local uiRefreshNeeded = false
 local uiRefreshTimer = 0
-local UI_REFRESH_DEBOUNCE = 0.35
+local uiRefreshFirstAt = 0
+-- Refresh the UI once the incoming stream pauses (1.5s), but at least every 5s during a long sync
+local UI_REFRESH_DEBOUNCE = 1.5
+local UI_REFRESH_MAX_WAIT = 5
 
 local ZONE_HELLO_INTERVAL = 900 -- 15 min cooldown on regular zone/instance loading screens
 local MANUAL_SYNC_COOLDOWN = 10
@@ -81,8 +94,14 @@ local function ResolveReceivedItemLink(itemID, itemLink, itemName)
 end
 
 local function ScheduleUIRefresh()
+    local nowGT = GetTime and GetTime() or 0
+    if not uiRefreshNeeded then
+        uiRefreshFirstAt = nowGT
+    end
     uiRefreshNeeded = true
-    uiRefreshTimer = UI_REFRESH_DEBOUNCE
+    -- Trailing debounce, capped so a long sync still refreshes now and then
+    local waited = nowGT - uiRefreshFirstAt
+    uiRefreshTimer = math.max(0, math.min(UI_REFRESH_DEBOUNCE, UI_REFRESH_MAX_WAIT - waited))
 end
 
 local function MarkDataReceived()
@@ -249,32 +268,48 @@ function Comms:Init()
             end
         end
 
-        elapsedSinceSend = elapsedSinceSend + elapsed
-        if elapsedSinceSend >= THROTTLE_INTERVAL and (#MSG_QUEUE > 0 or #MSG_QUEUE_LOW > 0) then
-            elapsedSinceSend = 0
-            local payload
-            if #MSG_QUEUE > 0 then
-                payload = table.remove(MSG_QUEUE, 1)
-            else
-                payload = table.remove(MSG_QUEUE_LOW, 1)
-            end
+        sendTokens = math.min(SEND_BURST, sendTokens + elapsed / SEND_REFILL)
+        local nowGT = GetTime and GetTime() or 0
+        if sendTokens >= 1 and nowGT >= sendBlockedUntil
+            and (#MSG_QUEUE_URGENT > 0 or #MSG_QUEUE > 0 or #MSG_QUEUE_LOW > 0) then
+            local queue = (#MSG_QUEUE_URGENT > 0 and MSG_QUEUE_URGENT) or (#MSG_QUEUE > 0 and MSG_QUEUE) or MSG_QUEUE_LOW
+            local payload = table.remove(queue, 1)
             if IsInGuild() then
+                local result
                 if C_ChatInfo and C_ChatInfo.SendAddonMessage then
-                    C_ChatInfo.SendAddonMessage(VM.PREFIX, payload, "GUILD")
+                    result = C_ChatInfo.SendAddonMessage(VM.PREFIX, payload, "GUILD")
                 elseif SendAddonMessage then
-                    SendAddonMessage(VM.PREFIX, payload, "GUILD")
+                    result = SendAddonMessage(VM.PREFIX, payload, "GUILD")
+                end
+                -- Newer clients return Enum.SendAddonMessageResult (0 = success, 3/8 = throttled),
+                -- older ones a boolean or nothing
+                local throttled = (result == 3 or result == 8 or result == false)
+                if throttled then
+                    table.insert(queue, 1, payload)
+                    sendBlockedUntil = nowGT + THROTTLE_BACKOFF
+                    sendTokens = 0
+                    Comms.sendStats.throttled = Comms.sendStats.throttled + 1
+                else
+                    sendTokens = sendTokens - 1
+                    local st = Comms.sendStats
+                    if st.since == 0 then st.since = time() end
+                    st.sent = st.sent + 1
+                    local cmd = payload:match("^([%u_]+)") or "?"
+                    st.byCmd[cmd] = (st.byCmd[cmd] or 0) + 1
                 end
             end
         end
     end)
 end
 
-local function IsLowPriority(payload)
-    return payload:sub(1, 4) == "INV_"
+local function QueueFor(payload)
+    if payload:sub(1, 4) == "INV_" then return MSG_QUEUE_LOW end
+    if payload:sub(1, 3) == "TX|" then return MSG_QUEUE end
+    return MSG_QUEUE_URGENT
 end
 
 function Comms:GetQueueSizes()
-    return #MSG_QUEUE, #MSG_QUEUE_LOW
+    return #MSG_QUEUE_URGENT + #MSG_QUEUE, #MSG_QUEUE_LOW
 end
 
 function Comms:SendRaw(payload)
@@ -291,9 +326,15 @@ function Comms:SendRaw(payload)
         end
         return false
     end
-    local queue = IsLowPriority(payload) and MSG_QUEUE_LOW or MSG_QUEUE
-    for _, existing in ipairs(queue) do
+    local queue = QueueFor(payload)
+    -- A newer version of the same transaction/request replaces the queued one (no stale double sends)
+    local key = payload:match("^(TX|[^|]+)|") or payload:match("^(REQ|[^|]+)|")
+    for i, existing in ipairs(queue) do
         if existing == fullPayload then return true end
+        if key and existing:sub(1, #key + 1) == key .. "|" then
+            queue[i] = fullPayload
+            return true
+        end
     end
     table.insert(queue, fullPayload)
     return true

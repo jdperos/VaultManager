@@ -91,3 +91,24 @@ check("max request qty belt 6", VM:GetMaxRequestQty(19146) == 6)
 VM.UI:Toggle(); for i = 1, 6 do VM.UI:SelectTab(i) end
 M.advance(1)
 M.dumpErrors("final")
+
+-- Send rate: a large ledger sync never exceeds the burst + ~1 message per second, and a
+-- throttle answer from the client pauses sending and keeps the message
+M.sent = {}
+for i = 1, 40 do VM.Comms:SendRaw("TX|RATE" .. i .. "|OUT|Mango|0|1|1|1|1|x|BANK_LOG|n||0|1") end
+M.advance(10)
+check("rate limited (<= 6 + ~10s)", #M.sent <= 16 and #M.sent >= 8)
+local origSend = C_ChatInfo.SendAddonMessage
+local calls = 0
+C_ChatInfo.SendAddonMessage = function(p, msg, ch) calls = calls + 1; if calls == 1 then return 3 end table.insert(M.sent, msg); return 0 end
+M.sent = {}
+M.advance(2)
+check("throttled message retried after pause", VM.Comms.sendStats.throttled >= 1 and #M.sent == 0)
+M.advance(5)
+check("sending resumes after backoff", #M.sent >= 1)
+C_ChatInfo.SendAddonMessage = origSend
+local reqFirst
+VM.Comms:SendRaw("REQ|URG1|Mango|1|1|1|PENDING|1|1|||1|FREE|0|x||0|0|0|0||||0|")
+M.sent = {}; M.advance(3)
+check("REQ jumps ahead of queued TX", M.sent[1] and M.sent[1]:find("^REQ|URG1") ~= nil)
+M.dumpErrors("rate")
