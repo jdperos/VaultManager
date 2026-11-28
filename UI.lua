@@ -3944,6 +3944,14 @@ function UI:BuildRankingPanel(panel)
         UI:OpenExportModal()
     end)
 
+    -- Totals of everyone shown (follows the filters and period below)
+    local totalsText = topBar:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    totalsText:SetPoint("LEFT", 2, 0)
+    totalsText:SetPoint("RIGHT", panel.helpBtn or exportBtn, "LEFT", -10, 0)
+    totalsText:SetJustifyH("LEFT")
+    totalsText:SetWordWrap(false)
+    panel.totalsText = totalsText
+
     local filterStrip = CreateFrame("Frame", nil, panel, "BackdropTemplate")
     filterStrip:SetHeight(28)
     filterStrip:SetPoint("TOPLEFT", 10, -38)
@@ -4169,8 +4177,17 @@ function UI:RefreshRanking()
     local ranked = VM.Ranking:GetRankingData(sortBy, sortDir, priceMode, period, hideOff, showLeg)
 
     panel.visibleRankingMains = {}
+    local sumIn, sumOut = 0, 0
     for _, grp in ipairs(ranked) do
         table.insert(panel.visibleRankingMains, grp.mainName)
+        sumIn = sumIn + (tonumber(grp.totalContributed) or 0)
+        sumOut = sumOut + (tonumber(grp.totalWithdrawn) or 0)
+    end
+    if panel.totalsText then
+        local net = sumIn - sumOut
+        panel.totalsText:SetText(string.format("Total (%d):  |cff44dd77Contributed|r %s   |cffff6666Received|r %s   Net %s%s|r",
+            #ranked, VM:FormatMoneyShort(sumIn), VM:FormatMoneyShort(sumOut),
+            (net >= 0) and "|cff44dd77" or "|cffff6666", ((net < 0) and "-" or "") .. VM:FormatMoneyShort(math.abs(net))))
     end
 
     if panel.toggleAllBtn then

@@ -72,3 +72,13 @@ VM.Ledger:MergeTabPurchaseDuplicates()
 check("tab purchase duplicate removed", VM.db.ledger.DUP1.deleted == true and not VM.db.ledger.TAB1.deleted)
 check("other member's withdrawal kept", not VM.db.ledger.OTHER.deleted)
 M.dumpErrors("tabdup")
+
+-- 7) The same purchase twice as TAB_PURCHASE: keep the one with category + note
+VM.db.ledger.TAB2 = { id = "TAB2", type = "OUT", player = "GUILD", rawSender = "Ke Rk", itemID = 0, itemLink = "GOLD", count = 1,
+    unitPriceAtTime = 2500000, timestamp = t0 - 86400, updatedAt = t0, source = "TAB_PURCHASE" }
+VM.db.ledger.TAB3 = { id = "TAB3", type = "OUT", player = "GUILD", rawSender = "Ke Rk", itemID = 0, itemLink = "GOLD", count = 1,
+    unitPriceAtTime = 2500000, timestamp = t0 - 86400, updatedAt = t0, source = "TAB_PURCHASE", guildCategory = "TABS", note = "New Guild Bank Tab" }
+VM.Ledger:MergeTabPurchaseDuplicates()
+check("double TAB_PURCHASE merged, complete one kept", VM.db.ledger.TAB2.deleted == true and not VM.db.ledger.TAB3.deleted)
+VM.UI:Toggle(); VM.UI:SelectTab(4); M.advance(1)
+M.dumpErrors("ranking")

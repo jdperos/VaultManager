@@ -290,29 +290,60 @@ local TAB_DUP_SKIP_SOURCES = {
 }
 function Ledger:MergeTabPurchaseDuplicates()
     if not VM:IsOfficer() or not VM.db or not VM.db.ledger then return 0 end
+    local function Amount(tx) return (tonumber(tx.unitPriceAtTime) or 0) * (tonumber(tx.count) or 1) end
+    local function IsGoldOut(tx)
+        return not tx.deleted and not tx.voided and not tx.isDerived and VM:NormalizeAction(tx.type) == "OUT"
+            and (tonumber(tx.itemID) == 0 or tx.itemLink == "GOLD")
+    end
+
+    -- Tab purchases, the most complete entry (category + note) first
     local tabs = {}
     for _, tx in pairs(VM.db.ledger) do
-        if tx.source == "TAB_PURCHASE" and not tx.deleted and tx.type == "OUT" then
-            tabs[#tabs + 1] = tx
-        end
+        if tx.source == "TAB_PURCHASE" and IsGoldOut(tx) then tabs[#tabs + 1] = tx end
     end
     if #tabs == 0 then return 0 end
+    table.sort(tabs, function(a, b)
+        local sa = (a.guildCategory and 2 or 0) + ((a.note and a.note ~= "") and 1 or 0)
+        local sb = (b.guildCategory and 2 or 0) + ((b.note and b.note ~= "") and 1 or 0)
+        if sa ~= sb then return sa > sb end
+        if (a.timestamp or 0) ~= (b.timestamp or 0) then return (a.timestamp or 0) < (b.timestamp or 0) end
+        return tostring(a.id) < tostring(b.id)
+    end)
+
     local now, removed = time(), 0
+    local function Remove(tx, keep)
+        tx.deleted, tx.updatedAt = true, now
+        VM.Comms:BroadcastTransaction(tx)
+        removed = removed + 1
+        VM:LogDebug(string.format("Tab purchase duplicate removed: %s (%s) = %s", tostring(tx.id), tostring(tx.source), tostring(keep.id)))
+    end
+
+    -- 1) The same purchase recorded twice as TAB_PURCHASE (e.g. by two clients or two log lines)
+    local kept = {}
     for _, tab in ipairs(tabs) do
-        local amount = (tab.unitPriceAtTime or 0) * (tab.count or 1)
+        local dup
+        for _, k in ipairs(kept) do
+            if Amount(k) == Amount(tab) and math.abs((k.timestamp or 0) - (tab.timestamp or 0)) <= 7200 then
+                dup = k
+                break
+            end
+        end
+        if dup then Remove(tab, dup) else kept[#kept + 1] = tab end
+    end
+
+    -- 2) The same purchase as a plain gold withdrawal on GUILD or on the buyer
+    for _, tab in ipairs(kept) do
+        local amount = Amount(tab)
         local buyer = VM:CanonicalActor(tab.rawSender or "")
         for _, tx in pairs(VM.db.ledger) do
-            if tx ~= tab and not tx.deleted and not tx.voided and not tx.isDerived and tx.type == "OUT"
-                and (tx.itemID == 0 or tx.itemLink == "GOLD") and not TAB_DUP_SKIP_SOURCES[tx.source or ""]
-                and (tx.unitPriceAtTime or 0) * (tx.count or 1) == amount
+            if tx ~= tab and IsGoldOut(tx) and Amount(tx) == amount
                 and math.abs((tx.timestamp or 0) - (tab.timestamp or 0)) <= 7200 then
                 local p = VM:NormalizeName(tx.player)
                 local actor = VM:CanonicalActor(tx.rawSender or tx.player)
-                if p == "GUILD" or (buyer ~= "" and actor == buyer) then
-                    tx.deleted, tx.updatedAt = true, now
-                    VM.Comms:BroadcastTransaction(tx)
-                    removed = removed + 1
-                    VM:LogDebug("Removed duplicate of tab purchase: " .. tostring(tx.id))
+                if TAB_DUP_SKIP_SOURCES[tx.source or ""] then
+                    VM:LogDebug(string.format("Tab purchase: kept %s (source %s)", tostring(tx.id), tostring(tx.source)))
+                elseif p == "GUILD" or (buyer ~= "" and actor == buyer) then
+                    Remove(tx, tab)
                     break
                 end
             end

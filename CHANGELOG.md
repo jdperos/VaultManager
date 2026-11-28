@@ -36,6 +36,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Guild Bank Tab Purchases:** Buying a new Guild Bank tab is recorded automatically as a guild expense (*Tabs*).
 - **Member Payments:** Cash on Delivery and trade payments for requests are credited to the paying member when the order is delivered. When the officer later deposits that gold in the Guild Bank, the deposit is booked as a transfer and does not count as the officer's personal donation.
 - **Delete Any Ledger Entry:** Officers can delete any non-derived Ledger entry after confirming. The deletion syncs to all guild members, and deleted bank log entries are not re-imported by later bank scans.
+- **Ranking totals:** The top of the *Ranking* tab shows the total contributed, received and net of everyone listed (follows the filters and period).
 - **Automatic Return Pairing:** When a member deposits the same item and amount they withdrew earlier, the two Ledger entries are paired automatically, no matter how much time passed in between. Both entries are voided and net to 0g. Items received through a request are not paired automatically.
 - **Pair / Void Return:** Officers can also pair a withdrawn item with its matching return by hand (same member, item and count), or unpair an automatic pairing. An entry that was unpaired by hand is never paired automatically again.
 - **Expand / Collapse All** in the *Ledger*, a **? Help** window that explains request statuses and officer buttons, and *(Active)* tab rule tooltips for each bank tab.
@@ -61,7 +62,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Monthly Ledger Compaction** is paused for now so that all clients keep identical Ledger data. Old deletion records are still cleaned up after 90 days.
 
 ### Fixed
-- **Guild Bank tab purchases counted twice:** A tab purchase that also showed up as a plain gold withdrawal of the same amount is now booked only once, under *Tabs*. Existing double entries are removed automatically.
+- **Guild Bank tab purchases counted twice:** A tab purchase that was recorded twice (as two tab purchases, or also as a plain gold withdrawal of the same amount) is now booked only once, under *Tabs*. Existing double entries are removed automatically.
 - **Withdraw of several stacks:** Requests that need more than one stack (e.g. 10 potions that stack to 5) no longer stop after the first stack. Vault Manager waits for the Guild Bank to finish each move before taking the next stack. If a withdrawal still stops halfway, the next *Withdraw* only takes the missing items instead of the full amount again.
 - Fixed Vault Manager failing to start its Guild Bank, sync and delivery features on clients that do not know the old Guild Bank open/close events.
 - Vault Manager now detects an open Guild Bank on clients and bag addons that do not report it (no Guild Bank open event, hidden default Guild Bank window). Withdraw, Return and scanning no longer depend on that detection: they are attempted directly and checked afterwards.
