@@ -829,6 +829,12 @@ function Comms:OnMessageReceived(msg, sender)
             req.goldAmount = req.quotedTotalPrice or req.quotedUnitPrice or 0
         end
 
+        -- Requests created before the last guild-wide reset are obsolete: never bring them back
+        local resetAt = tonumber(VM.db.epochAt) or 0
+        if resetAt > 0 and req.createdAt > 0 and req.createdAt < resetAt then
+            return
+        end
+
         if req.updatedAt >= recentPeerBroadcasts.reqTs then
             recentPeerBroadcasts.reqTs = req.updatedAt
             recentPeerBroadcasts.reqAt = nowGT

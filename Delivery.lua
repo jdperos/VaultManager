@@ -334,9 +334,14 @@ end
 --------------------------------------------------------------------------------
 -- Member side: in-addon notification when one of MY requests changes status
 --------------------------------------------------------------------------------
+-- Only changes made in the last few minutes are announced: a sync after login replays old
+-- requests, and those must not be reported as news.
+local NOTIFY_MAX_AGE = 15 * 60
 function D:OnRequestUpdated(old, new)
     if not new or not IsMyMain(new.requester) then return end
     if old and old.status == new.status then return end
+    local changedAt = tonumber(new.updatedAt) or 0
+    if changedAt <= 0 or math.abs(time() - changedAt) > NOTIFY_MAX_AGE then return end
     local label = ReqLabel(new)
     local msg
     if new.status == "APPROVED" and (not old or old.status == "PENDING") then

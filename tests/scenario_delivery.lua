@@ -177,3 +177,18 @@ M.trade.myMoney = 50000
 M.fire("TRADE_ACCEPT_UPDATE", 1, 1); M.fire("UI_INFO_MESSAGE", 0, "Trade complete."); M.advance(1)
 check("both gold requests completed by one trade", VM.db.requests.G1.status == "FULFILLED" and VM.db.requests.G2.status == "FULFILLED")
 M.dumpErrors("gold")
+
+-- 16) Login sync replaying old requests: no "declined/delivered" messages for old changes
+M.playerRank = 3; M.playerName = "Mango"; M.prints = {}
+local old = time() - 3 * 86400
+recv(string.format("REQ|OLD9|Mango|19146|1|1|REJECTED|%d|%d|Thallock||1|PERCENT|50|Devout Belt||0|%d|1|0||||0|", old, old, old), "Thallock")
+local noisy = false for _, p in ipairs(M.prints) do if p:find("declined") then noisy = true end end
+check("old request replay is silent", VM.db.requests.OLD9 ~= nil and not noisy)
+
+-- 17) Requests created before the last guild-wide reset are ignored
+VM.db.epochAt = time() - 3600
+recv(string.format("REQ|OLD10|Mango|19146|1|1|FULFILLED|%d|%d|Thallock||1|PERCENT|50|Devout Belt||0|%d|1|0||||0|", time() - 7200, time() - 10, time() - 10), "Thallock")
+check("pre-reset request ignored", VM.db.requests.OLD10 == nil)
+VM.db.epochAt = nil
+M.playerRank = 1; M.playerName = "Thallock"
+M.dumpErrors("replay")

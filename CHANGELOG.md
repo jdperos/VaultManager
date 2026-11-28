@@ -6,6 +6,10 @@ All notable changes to **Vault Manager** will be documented in this file.
 
 ## [1.5.1] - Unreleased
 
+### Fixed
+- Fixed members getting a burst of old *declined* and *delivered* messages after logging in. Only request changes from the last few minutes are announced.
+- Fixed requests from before a guild-wide reset coming back through syncing with other guild members.
+
 ## [1.5.0] - 2026-11-28
 
 ### Added
