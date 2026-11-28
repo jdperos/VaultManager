@@ -15,6 +15,23 @@ jobs:
         with:
           fetch-depth: 0
 
+      # CurseForge should only show the notes of the version being released:
+      # keep the "## [x.y.z]" section of CHANGELOG.md that matches the tag (vx.y.z).
+      - name: Extract release notes for this version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VERSION" '
+            /^## \[/ { if (found) exit; if (index($0, "## [" ver "]") == 1) found = 1 }
+            found { print }
+          ' CHANGELOG.md | tr -d '\r' > RELEASE_NOTES.md
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "::warning::No section for $VERSION in CHANGELOG.md, using the full changelog"
+          else
+            mv RELEASE_NOTES.md CHANGELOG.md
+            echo "Release notes for $VERSION:"
+            cat CHANGELOG.md
+          fi
+
       - name: Run BigWigs Packager
         uses: BigWigsMods/packager@v2
         env:
