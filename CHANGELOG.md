@@ -6,6 +6,10 @@ All notable changes to **Vault Manager** will be documented in this file.
 
 ## [1.5.1] - Unreleased
 
+### Added
+- **Where the payment is:** Delivered requests show *Paid … — held by <officer>* until that officer deposits the gold in the Guild Bank, then *Paid … — deposited*. Officers see at the top of *Requests* how much member gold each officer still holds (red after 3 days).
+- **Deposit reminder:** An officer who holds member payments is reminded when opening the Guild Bank and can deposit the amount with one click.
+
 ### Fixed
 - Fixed *Fill Trade* for a single order not reaching members with two-word names: the trade message now uses the full name (with first-name fallback) and includes older debt, like *Fill All*.
 - Fixed *Fill Trade* reporting items as missing from your bags when they were already in the trade window.

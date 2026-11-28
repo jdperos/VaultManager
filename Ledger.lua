@@ -510,6 +510,50 @@ function Ledger:GetHeldCash(officerName)
     return math.max(0, held)
 end
 
+-- Where member payments are now: each officer holds what was paid to them until they deposit it.
+-- Deposits (TRANSFER) settle the holder's oldest payments first.
+-- Returns holders[canonicalName] = { name, held, oldestAt } and byRequest[reqID] = { paid, held, holder }
+function Ledger:GetPaymentCustody()
+    local holders, byRequest = {}, {}
+    if not VM.db or not VM.db.ledger then return holders, byRequest end
+    local payments, transferred = {}, {}
+    for _, tx in pairs(VM.db.ledger) do
+        if tx and not tx.deleted and not tx.voided then
+            if tx.source == "PAYMENT" and tx.officer and tx.officer ~= "" then
+                payments[#payments + 1] = tx
+            elseif tx.source == "TRANSFER" then
+                local who = VM:CanonicalActor(tx.rawSender or tx.player)
+                local full = (tx.unitPriceAtTime or 0) * (tx.count or 1)
+                transferred[who] = (transferred[who] or 0) + (tonumber(tx.chargedTotalPrice) or full)
+            end
+        end
+    end
+    table.sort(payments, function(a, b)
+        if (a.timestamp or 0) ~= (b.timestamp or 0) then return (a.timestamp or 0) < (b.timestamp or 0) end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    for _, tx in ipairs(payments) do
+        local who = VM:CanonicalActor(tx.officer)
+        local amount = (tx.unitPriceAtTime or 0) * (tx.count or 1)
+        local covered = math.min(amount, transferred[who] or 0)
+        transferred[who] = (transferred[who] or 0) - covered
+        local open = amount - covered
+        if open > 0 then
+            local h = holders[who]
+            if not h then h = { name = who, held = 0, oldestAt = tx.timestamp or 0 }; holders[who] = h end
+            h.held = h.held + open
+        end
+        if tx.fulfillmentId then
+            local r = byRequest[tx.fulfillmentId]
+            if not r then r = { paid = 0, held = 0, holder = who }; byRequest[tx.fulfillmentId] = r end
+            r.paid = r.paid + amount
+            r.held = r.held + open
+            if open > 0 then r.holder = who end
+        end
+    end
+    return holders, byRequest
+end
+
 -- Officer deposit of collected member payments: full log amount kept for deduplication,
 -- chargedTotalPrice = transferred part (valued 0). Any remainder counts as the officer's donation.
 function Ledger:RecordTransferDeposit(officerName, depositCopper, transferCopper, customTimestamp)

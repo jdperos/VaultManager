@@ -1835,8 +1835,45 @@ end
 
 -- Auto-opens VM when Guild Bank opens: Requests tab if officer has open orders, otherwise Vault & Requests
 -- attempt: 1..3 (repeated shortly after the bank opened); openedAt: GetTime() of the bank session start
+-- Officer holds member payments: offer to deposit them (the officer clicks the button themselves)
+function Fulfillment:RemindHeldPayments()
+    if not VM:IsOfficer() or not VM.Ledger or not VM.Ledger.GetHeldCash then return end
+    local held = VM.Ledger:GetHeldCash(VM:GetPlayerName())
+    if held <= 0 then return end
+    local have = (GetMoney and GetMoney()) or 0
+    local amount = math.min(held, have)
+    VM:Print(string.format("|cffffaa00You hold %s of member payments. Deposit it in the Guild Bank so it is booked as a transfer.|r",
+        VM:FormatMoney(held)))
+    if amount <= 0 or not StaticPopupDialogs or not StaticPopup_Show or not DepositGuildBankMoney then return end
+    StaticPopupDialogs["VAULTMANAGER_DEPOSIT_HELD"] = StaticPopupDialogs["VAULTMANAGER_DEPOSIT_HELD"] or {
+        text = "You hold %s of member payments.\n\nDeposit it in the Guild Bank now?",
+        button1 = "Deposit",
+        button2 = "Later",
+        OnAccept = function(dlg)
+            local amt = dlg and dlg.data and dlg.data.amount or 0
+            if amt > 0 and DepositGuildBankMoney then
+                DepositGuildBankMoney(amt)
+                VM:Print(string.format("Deposited %s. It is booked as a transfer of member payments once the bank log updates.", VM:FormatMoney(amt)))
+            end
+        end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+        preferredIndex = 3,
+    }
+    local dlg = StaticPopup_Show("VAULTMANAGER_DEPOSIT_HELD", VM:FormatMoneyPlain(amount))
+    if dlg then dlg.data = { amount = amount } end
+end
+
 function Fulfillment:OnGuildBankOpened(attempt, openedAt)
     attempt = attempt or 1
+    if attempt == 1 and C_Timer and C_Timer.After then
+        C_Timer.After(2, function()
+            if VM.BankScanner and VM.BankScanner.IsBankOpen and VM.BankScanner:IsBankOpen() then
+                Fulfillment:RemindHeldPayments()
+            end
+        end)
+    end
     if not VM.UI then return end
     local mf = _G["VaultManagerMainFrame"]
     if attempt > 1 then

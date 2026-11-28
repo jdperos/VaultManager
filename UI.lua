@@ -857,11 +857,12 @@ function UI:CreateRequestsHelpModal()
     body:SetJustifyV("TOP")
     body:SetText(
         "|cff26a6f2Statuses|r\n" ..
-        "• |cffffcc33PENDING|r — Waiting for officer approval. Stock is not yet reserved.\n" ..
+        "• |cffffcc33PENDING|r — Waiting for officer approval. The items are already reserved.\n" ..
         "• |cff26a6f2APPROVED|r — Accepted. Items are soft-locked in the Vault until withdrawn.\n" ..
         "• |cff44dd77PREPARED|r — Withdrawn by an officer and awaiting Mail or Trade delivery.\n" ..
         "• |cffff5555UNPAID|r — Delivered by trade but not (fully) paid.\n" ..
         "• |cff999999HISTORY|r — Fulfilled, rejected, cancelled, or written off (pruned after 30 days).\n" ..
+        "• |cffffaa00Paid — held by <officer>|r — The member paid; the officer who received the gold has not deposited it yet. Officers see the total per officer at the top (red after 3 days) and are offered a deposit when they open the Guild Bank.\n" ..
         "|cff26a6f2Everyone|r — request items in Vault & Requests or gold with + Request Gold; cancel your own pending/approved requests; one request holds at most 6 stacks. You get a message when your request is approved, ready or sent.\n\n" ..
         "|cffffaa00Officers|r — workflow (only the next step is active; finished steps turn green)\n" ..
         "• |cff26a6f2Approve + Withdraw|r / |cff26a6f2Withdraw All|r — Approve and take out in one click, or take out every approved request in a row.\n" ..
@@ -3079,6 +3080,59 @@ function UI:RefreshRequests()
         end
     end
 
+    -- Member payments held by officers (not deposited in the Guild Bank yet)
+    local custody, custodyByReq = {}, {}
+    if VM.Ledger and VM.Ledger.GetPaymentCustody then
+        custody, custodyByReq = VM.Ledger:GetPaymentCustody()
+    end
+    do
+        local list = {}
+        for _, h in pairs(custody) do list[#list + 1] = h end
+        table.sort(list, function(a, b) return a.held > b.held end)
+        local hdr = panel.scroll.heldHeader
+        if #list > 0 and isOff then
+            if not hdr then
+                hdr = CreateFrame("Frame", nil, content, "BackdropTemplate")
+                hdr:SetSize(732, 24)
+                ApplyModernBackdrop(hdr, THEME.headerBg, THEME.border)
+                hdr.text = hdr:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                hdr.text:SetPoint("LEFT", 8, 0)
+                hdr.text:SetPoint("RIGHT", -8, 0)
+                hdr.text:SetJustifyH("LEFT")
+                hdr.text:SetWordWrap(false)
+                hdr:EnableMouse(true)
+                hdr:SetScript("OnEnter", function(selfHdr)
+                    GameTooltip:SetOwner(selfHdr, "ANCHOR_BOTTOM")
+                    GameTooltip:AddLine("Member payments held by officers")
+                    GameTooltip:AddLine("Gold members paid by trade or Cash on Delivery stays with the officer who received it until they deposit it in the Guild Bank. Red after 3 days.", 1, 1, 1, true)
+                    for _, h in ipairs(selfHdr.list or {}) do
+                        local days = math.floor((time() - (h.oldestAt or time())) / 86400)
+                        GameTooltip:AddDoubleLine(h.name, string.format("%s  (oldest %dd)", VM:FormatMoneyPlain(h.held), days), 0.9, 0.9, 0.9, 1, 0.82, 0)
+                    end
+                    GameTooltip:Show()
+                end)
+                hdr:SetScript("OnLeave", function() GameTooltip:Hide() end)
+                panel.scroll.heldHeader = hdr
+            end
+            hdr.list = list
+            local parts = {}
+            for i, h in ipairs(list) do
+                if i > 4 then parts[#parts + 1] = string.format("+%d more", #list - 4) break end
+                local age = time() - (h.oldestAt or time())
+                local ageTxt = (age >= 86400) and string.format("%dd", math.floor(age / 86400)) or string.format("%dh", math.floor(age / 3600))
+                local col = (age >= 3 * 86400) and "|cffff5555" or "|cffffd700"
+                parts[#parts + 1] = string.format("%s %s%s|r |cff888888(%s)|r", VM:ColorizeName(h.name), col, VM:FormatMoneyShort(h.held), ageTxt)
+            end
+            hdr.text:SetText("|cffffaa00Held by officers, not deposited:|r  " .. table.concat(parts, "   "))
+            hdr:ClearAllPoints()
+            hdr:SetPoint("TOPLEFT", 4, -y)
+            hdr:Show()
+            y = y + 26
+        elseif hdr then
+            hdr:Hide()
+        end
+    end
+
     for _, sec in ipairs(REQ_SECTIONS) do
         local list = buckets[sec.key]
         if #list > 0 then
@@ -3222,6 +3276,15 @@ function UI:RefreshRequests()
                             metaStr = metaStr .. string.format("  |cffffaa00Awaiting CoD payment %s|r", VM:FormatMoney(owed))
                         else
                             metaStr = metaStr .. string.format("  |cffff5555Owes %s|r", VM:FormatMoney(owed))
+                        end
+                    end
+                    local pay = custodyByReq[req.id]
+                    if pay and pay.paid > 0 then
+                        if pay.held > 0 then
+                            metaStr = metaStr .. string.format("  |cffffaa00Paid %s — held by %s, not deposited|r",
+                                VM:FormatMoney(pay.paid), VM:ColorizeName(pay.holder))
+                        else
+                            metaStr = metaStr .. string.format("  |cff44dd77Paid %s — deposited|r", VM:FormatMoney(pay.paid))
                         end
                     end
                     if req.deliveryPref == "MAIL" or req.deliveryPref == "TRADE" then

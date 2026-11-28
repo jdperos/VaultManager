@@ -214,3 +214,17 @@ local missing = false for _, p in ipairs(M.prints) do if p:find("missing from ba
 check("item already in trade not reported missing", not missing)
 M.offlineNames = {}
 M.dumpErrors("filltrade")
+
+-- 19) Custody of member payments: held by the receiving officer until deposited
+for id, tx in pairs(VM.db.ledger) do if tx.source == "PAYMENT" or tx.source == "TRANSFER" then VM.db.ledger[id] = nil end end
+VM.db.requests.C19 = { id = "C19", requester = "Thall Notthrall", itemID = 19146, count = 1, status = "FULFILLED", completedMethod = "TRADE", completedAt = time(), createdAt = time(), updatedAt = time(), quotedTotalPrice = 50000 }
+VM.Ledger:RecordPayment("Thall Notthrall", 50000, "Mango Tidecaller", "TRADE", nil, "C19")
+local holders, byReq = VM.Ledger:GetPaymentCustody()
+check("payment held by receiving officer", holders["Mango Tidecaller"] and holders["Mango Tidecaller"].held == 50000)
+check("request shows paid and held", byReq.C19 and byReq.C19.paid == 50000 and byReq.C19.held == 50000 and byReq.C19.holder == "Mango Tidecaller")
+VM.UI:Toggle(); VM.UI:SelectTab(2); M.advance(1)
+VM.Ledger:RecordTransferDeposit("Mango Tidecaller", 50000, 50000, time() + 5)
+holders, byReq = VM.Ledger:GetPaymentCustody()
+check("deposit settles held payment", holders["Mango Tidecaller"] == nil and byReq.C19.held == 0)
+VM.UI:RefreshAll(); M.advance(1)
+M.dumpErrors("custody")
