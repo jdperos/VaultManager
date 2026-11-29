@@ -14,6 +14,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Rename Guild Bank tabs:** Officers can suggest a name for a tab in *Settings* (*Rename*). The Guild Master is asked to approve or reject it when opening the Guild Bank; approved names are used in Vault Manager for everyone and the tab is renamed in the game where the client allows it.
 
 ### Changed
+- **Clearer Settings:** Every setting is one row with its name and a short explanation on the left and the choice on the right, grouped under Display, Messages, My Requests, Sync & Diagnostics and Local Maintenance. Window scale, delivery preference and tab rules are now dropdowns, and a tab rule shows *not saved* until you click *Save*.
 - **Faster vault sync:** When only a few items changed, only those items are sent to guildmates instead of the whole vault, and an unchanged vault is not sent again at all. Members on older versions still receive the full vault.
 
 ### Fixed

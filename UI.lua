@@ -14,6 +14,7 @@ local guildExpenseModalFrame
 local exportModalFrame
 local assignModalFrame
 local rankingPeriodDropdownFrame
+local choiceMenuFrame
 local bankValDropdownFrame
 
 local STATE = {
@@ -553,6 +554,7 @@ local function HideAllPopups()
     if exportModalFrame then exportModalFrame:Hide() end
     if assignModalFrame then assignModalFrame:Hide() end
     if rankingPeriodDropdownFrame then rankingPeriodDropdownFrame:Hide() end
+    if choiceMenuFrame then choiceMenuFrame:Hide() end
     if bankValDropdownFrame then bankValDropdownFrame:Hide() end
 end
 
@@ -4931,43 +4933,183 @@ local function FormatTabRange(indices)
     return "Tabs " .. table.concat(parts, ", ")
 end
 
-local function MakeCheck(parent, label, help, onClick)
-    local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
-    cb:SetSize(20, 20)
-    cb.label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    cb.label:SetPoint("LEFT", cb, "RIGHT", 4, 0)
-    cb.label:SetText(label)
-    if onClick then cb:SetScript("OnClick", onClick) end
-    AttachHelp(cb, help)
-    return cb
+--------------------------------------------------------------------------------
+-- SETTINGS: one row per setting, name and explanation on the left, choices on the right
+--------------------------------------------------------------------------------
+local SET_ROW_W = 716
+
+-- Shared choice menu used by the dropdowns in Settings
+function UI:OpenChoiceMenu(anchor, options, current, onSelect)
+    if not choiceMenuFrame then
+        choiceMenuFrame = CreateFrame("Frame", "VaultManagerChoiceMenu", UIParent, "BackdropTemplate")
+        choiceMenuFrame:SetFrameStrata("FULLSCREEN_DIALOG")
+        choiceMenuFrame:SetFrameLevel(260)
+        choiceMenuFrame:SetClampedToScreen(true)
+        ApplyModernBackdrop(choiceMenuFrame, { 0.05, 0.06, 0.08, 0.98 }, THEME.accent)
+        choiceMenuFrame.buttons = {}
+        choiceMenuFrame:Hide()
+        table.insert(UISpecialFrames, "VaultManagerChoiceMenu")
+    end
+    local m = choiceMenuFrame
+    if m:IsShown() and m.anchor == anchor then
+        m:Hide()
+        return
+    end
+    m.anchor = anchor
+    local width = math.max(anchor:GetWidth() or 120, 120)
+    for _, b in ipairs(m.buttons) do b:Hide() end
+    for i, opt in ipairs(options) do
+        local b = m.buttons[i]
+        if not b then
+            b = CreateFrame("Button", nil, m, "BackdropTemplate")
+            ApplyModernBackdrop(b, THEME.rowOdd, { 0, 0, 0, 0 })
+            b.label = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            b.label:SetPoint("LEFT", 6, 0)
+            b.label:SetPoint("RIGHT", -6, 0)
+            b.label:SetJustifyH("LEFT")
+            b:SetScript("OnEnter", function(selfBtn) selfBtn:SetBackdropColor(THEME.rowHover[1], THEME.rowHover[2], THEME.rowHover[3], 1) end)
+            b:SetScript("OnLeave", function(selfBtn) selfBtn:SetBackdropColor(THEME.rowOdd[1], THEME.rowOdd[2], THEME.rowOdd[3], THEME.rowOdd[4]) end)
+            m.buttons[i] = b
+        end
+        b:SetSize(width - 8, 22)
+        b:ClearAllPoints()
+        b:SetPoint("TOPLEFT", 4, -4 - (i - 1) * 24)
+        b.label:SetText((opt.key == current and "|cffffd700" or "|cffdddddd") .. opt.label .. "|r")
+        b:SetScript("OnClick", function()
+            m:Hide()
+            if onSelect then onSelect(opt.key) end
+        end)
+        b:Show()
+    end
+    m:SetSize(width, 8 + #options * 24)
+    m:ClearAllPoints()
+    m:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
+    m:Show()
 end
 
-local function MakeHeader(parent, title, desc, y)
-    local t = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    t:SetPoint("TOPLEFT", 0, y or 0)
-    t:SetText(title)
-    local d
-    if desc then
-        d = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        d:SetPoint("TOPLEFT", t, "BOTTOMLEFT", 0, -3)
-        d:SetWidth(700)
-        d:SetJustifyH("LEFT")
-        d:SetText(desc)
+local function OptionLabel(options, key)
+    for _, o in ipairs(options) do
+        if o.key == key then return o.label end
     end
+    return options[1] and options[1].label or ""
+end
+
+-- Section title with a thin line under it
+local function MakeHeader(parent, title, desc)
+    local t = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    t:SetPoint("TOPLEFT", 0, 0)
+    t:SetText(title)
+    local d = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    d:SetPoint("TOPLEFT", t, "BOTTOMLEFT", 0, -3)
+    d:SetWidth(SET_ROW_W)
+    d:SetJustifyH("LEFT")
+    d:SetText(desc or "")
     local line = parent:CreateTexture(nil, "ARTWORK")
     line:SetHeight(1)
-    line:SetPoint("TOPLEFT", t, "BOTTOMLEFT", 0, desc and -18 or -4)
-    line:SetPoint("RIGHT", parent, "RIGHT", -10, 0)
+    line:SetPoint("TOPLEFT", t, "BOTTOMLEFT", 0, -18)
+    line:SetWidth(SET_ROW_W)
     line:SetColorTexture(THEME.border[1], THEME.border[2], THEME.border[3], 0.8)
     return t, d
 end
 
-local function MakeSub(parent, text, y)
-    local t = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    t:SetPoint("TOPLEFT", 0, y)
-    t:SetText(text)
-    return t
+local function MakeGroupTitle(parent, text)
+    local f = CreateFrame("Frame", nil, parent)
+    f:SetSize(SET_ROW_W, 22)
+    f.text = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    f.text:SetPoint("BOTTOMLEFT", 2, 3)
+    f.text:SetText(text)
+    f.isGroupTitle = true
+    return f
 end
+
+-- A settings row: name (and a short explanation) on the left, controls are anchored to row.right
+local function MakeSettingRow(parent, label, desc, height)
+    local r = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    r:SetSize(SET_ROW_W, height or (desc and 40 or 28))
+    ApplyModernBackdrop(r, THEME.rowOdd, { 0, 0, 0, 0 })
+    r.label = r:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    r.label:SetJustifyH("LEFT")
+    r.label:SetText(label)
+    if desc then
+        r.label:SetPoint("TOPLEFT", 10, -6)
+        r.desc = r:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        r.desc:SetPoint("TOPLEFT", r.label, "BOTTOMLEFT", 0, -3)
+        r.desc:SetWidth(400)
+        r.desc:SetJustifyH("LEFT")
+        r.desc:SetText(desc)
+    else
+        r.label:SetPoint("LEFT", 10, 0)
+    end
+    return r
+end
+
+-- Checkbox on the right; clicking anywhere on the row toggles it
+local function AddRowCheck(row, help, onClick)
+    local cb = CreateFrame("CheckButton", nil, row, "UICheckButtonTemplate")
+    cb:SetSize(24, 24)
+    cb:SetPoint("RIGHT", -10, 0)
+    if onClick then cb:SetScript("OnClick", onClick) end
+    AttachHelp(cb, help)
+    row:EnableMouse(true)
+    row:SetScript("OnMouseUp", function()
+        if cb:IsEnabled() then cb:Click() end
+    end)
+    row.check = cb
+    return cb
+end
+
+-- Dropdown on the right
+local function AddRowDropdown(row, width, options, getValue, onSelect, help)
+    local dd = CreateModernDropdown(row, width, 22, OptionLabel(options, getValue()))
+    dd:SetPoint("RIGHT", -10, 0)
+    dd.options = options
+    dd:SetScript("OnClick", function(selfBtn)
+        if not selfBtn:IsEnabled() then return end
+        UI:OpenChoiceMenu(selfBtn, selfBtn.options, getValue(), function(key)
+            onSelect(key)
+            selfBtn:SetText(OptionLabel(selfBtn.options, getValue()))
+            UI:RefreshSettings()
+        end)
+    end)
+    dd.Update = function(selfBtn) selfBtn:SetText(OptionLabel(selfBtn.options, getValue())) end
+    if help then AttachHelp(dd, help) end
+    row.dropdown = dd
+    return dd
+end
+
+-- Stack rows and group titles from top to bottom with alternating backgrounds; returns the new y
+local function StackRows(items, startY)
+    local y = startY
+    local stripe = 0
+    for _, it in ipairs(items) do
+        if it:IsShown() then
+            it:ClearAllPoints()
+            it:SetPoint("TOPLEFT", 0, -y)
+            if it.isGroupTitle then
+                stripe = 0
+                y = y + it:GetHeight()
+            else
+                stripe = stripe + 1
+                local bg = (stripe % 2 == 0) and THEME.rowEven or THEME.rowOdd
+                if it.SetBackdropColor then it:SetBackdropColor(bg[1], bg[2], bg[3], bg[4] or 1) end
+                y = y + it:GetHeight() + 2
+            end
+        end
+    end
+    return y
+end
+
+local SCALE_OPTIONS = {
+    { key = 75, label = "75%" }, { key = 90, label = "90%" }, { key = 100, label = "100%" },
+    { key = 110, label = "110%" }, { key = 125, label = "125%" }, { key = 150, label = "150%" },
+    { key = 175, label = "175%" }, { key = 200, label = "200%" },
+}
+local DELIVERY_OPTIONS = {
+    { key = "NONE", label = "No preference" }, { key = "MAIL", label = "Mail" }, { key = "TRADE", label = "Trade" },
+}
+local RULE_OPTIONS = {
+    { key = "FREE", label = "Free-for-All" }, { key = "PERCENT", label = "% of AH price" }, { key = "LOCKED", label = "Locked" },
+}
 
 function UI:BuildSettingsPanel(panel)
     panel.scroll = CreateScrollArea(panel, -6, 6)
@@ -4977,84 +5119,67 @@ function UI:BuildSettingsPanel(panel)
     -- MEMBER SETTINGS (everyone, own client only)
     ----------------------------------------------------------------------------
     local mem = CreateFrame("Frame", nil, content)
-    mem:SetSize(728, 290)
-    mem:SetPoint("TOPLEFT", 6, -4)
+    mem:SetSize(SET_ROW_W, 100)
     panel.memberSec = mem
-    MakeHeader(mem, "|cff26a6f2Member Settings|r", "Personal preferences. They only change your own Vault Manager.", 0)
+    MakeHeader(mem, "|cff26a6f2Member Settings|r", "Personal preferences. They only change your own Vault Manager.")
+    local memItems = {}
 
-    local scaleLabel = mem:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    scaleLabel:SetPoint("TOPLEFT", 0, -46)
-    scaleLabel:SetText("Window scale (50% - 200%):")
-    local scaleEditBox = CreateModernEditBox(mem, 50, 22, true)
-    scaleEditBox:SetPoint("LEFT", scaleLabel, "RIGHT", 8, 0)
-    scaleEditBox:SetText("100")
-    local scaleValDisplay = mem:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    scaleValDisplay:SetPoint("LEFT", scaleEditBox, "RIGHT", 8, 0)
-    local scaleApplyBtn = CreateModernButton(mem, 55, 22, "Apply", THEME.accent)
-    scaleApplyBtn:SetPoint("LEFT", scaleValDisplay, "RIGHT", 8, 0)
-    scaleApplyBtn:SetScript("OnClick", function()
-        local val = tonumber(scaleEditBox:GetText()) or 100
-        if val < 50 then val = 50 elseif val > 200 then val = 200 end
-        scaleEditBox:SetText(tostring(val))
-        local prefs = GetUIPrefs()
-        prefs.uiScale = val / 100
-        if mainFrame then mainFrame:SetScale(val / 100) end
-        scaleValDisplay:SetText(string.format("(%d%%)", val))
-    end)
-    AttachHelp(scaleApplyBtn, "Changes the size of the Vault Manager window. Drag the bottom-right corner of the window to make it taller. /vm reset restores 100% and centers the window.")
-    panel.UpdateScaleButtons = function()
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Display|r"))
+    local rScale = MakeSettingRow(mem, "Window scale", "Size of the Vault Manager window. Drag the bottom-right corner to make it taller.")
+    panel.scaleDropdown = AddRowDropdown(rScale, 110, SCALE_OPTIONS, function()
         local pct = math.floor((GetUIPrefs().uiScale or 1.0) * 100 + 0.5)
-        scaleEditBox:SetText(tostring(pct))
-        scaleValDisplay:SetText(string.format("(%d%%)", pct))
+        return pct
+    end, function(key)
+        GetUIPrefs().uiScale = key / 100
+        if mainFrame then mainFrame:SetScale(key / 100) end
+    end, "/vm reset restores 100% and centers the window.")
+    -- Values outside the list (e.g. from older versions) are still shown
+    panel.scaleDropdown.Update = function(selfBtn)
+        local pct = math.floor((GetUIPrefs().uiScale or 1.0) * 100 + 0.5)
+        selfBtn:SetText(pct .. "%")
     end
+    table.insert(memItems, rScale)
 
-    panel.minimapCb = MakeCheck(mem, "Show minimap button", "Shows the Vault Manager button on the edge of the minimap. Its badge counts open requests.", function(cb)
+    local rMinimap = MakeSettingRow(mem, "Minimap button", "Button on the edge of the minimap. Its badge counts open requests.")
+    panel.minimapCb = AddRowCheck(rMinimap, "Show or hide the minimap button.", function(cb)
         if VM.Minimap and VM.Minimap.SetHidden then VM.Minimap:SetHidden(not cb:GetChecked()) end
     end)
-    panel.minimapCb:SetPoint("TOPLEFT", 0, -74)
-    panel.chatNotifCb = MakeCheck(mem, "Chat messages", "Vault Manager messages in your chat (request updates, payments, scans). Errors are always shown.", function(cb)
-        GetUIPrefs().enableChatNotifications = cb:GetChecked() and true or false
-    end)
-    panel.chatNotifCb:SetPoint("TOPLEFT", 240, -74)
-    panel.newerVerNotifCb = MakeCheck(mem, "Tell me about new versions", "Prints a chat message when a guild member runs a newer Vault Manager version.", function(cb)
-        GetUIPrefs().notifyNewerVersion = cb:GetChecked() and true or false
-    end)
-    panel.newerVerNotifCb:SetPoint("TOPLEFT", 480, -74)
-    panel.legacyFilterCb = MakeCheck(mem, "Include former members in Ranking", "Characters who left the guild (Legacy Members) are listed at the bottom of the Ranking by default. You can also toggle this on the Ranking tab.", function(cb)
+    table.insert(memItems, rMinimap)
+
+    local rLegacy = MakeSettingRow(mem, "Former members in Ranking", "List characters who left the guild at the bottom of the Ranking. Also on the Ranking tab.")
+    panel.legacyFilterCb = AddRowCheck(rLegacy, "Show former guild members (Legacy Members) in the Ranking.", function(cb)
         GetUIPrefs().showLegacyRanking = cb:GetChecked() and true or false
     end)
-    panel.legacyFilterCb:SetPoint("TOPLEFT", 0, -100)
+    table.insert(memItems, rLegacy)
 
-    local delivLabel = mem:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    delivLabel:SetPoint("TOPLEFT", 4, -132)
-    delivLabel:SetText("How I want to receive my requests:")
-    local delivMailBtn = CreateModernButton(mem, 56, 20, "Mail")
-    delivMailBtn:SetPoint("LEFT", delivLabel, "RIGHT", 8, 0)
-    local delivTradeBtn = CreateModernButton(mem, 56, 20, "Trade")
-    delivTradeBtn:SetPoint("LEFT", delivMailBtn, "RIGHT", 4, 0)
-    local function SetDeliv(v)
-        local prefs = GetUIPrefs()
-        prefs.deliveryPref = (prefs.deliveryPref == v) and nil or v
-        UI:RefreshSettings()
-    end
-    delivMailBtn:SetScript("OnClick", function() SetDeliv("MAIL") end)
-    delivTradeBtn:SetScript("OnClick", function() SetDeliv("TRADE") end)
-    AttachHelp(delivMailBtn, "Officers see this on your new requests. Mail: sent to you, usually with Cash on Delivery (you pay when you take it out of the mailbox). Click again to clear.")
-    AttachHelp(delivTradeBtn, "Officers see this on your new requests. Trade: you meet the officer and pay in the trade window. Click again to clear.")
-    panel.delivMailBtn, panel.delivTradeBtn = delivMailBtn, delivTradeBtn
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Messages|r"))
+    local rChat = MakeSettingRow(mem, "Chat messages", "Request updates, payments and scans in your chat. Errors are always shown.")
+    panel.chatNotifCb = AddRowCheck(rChat, "Vault Manager messages in your chat.", function(cb)
+        GetUIPrefs().enableChatNotifications = cb:GetChecked() and true or false
+    end)
+    table.insert(memItems, rChat)
 
-    MakeSub(mem, "|cff26a6f2Sync & Diagnostics|r", -164)
-    local diagInfo = mem:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    diagInfo:SetPoint("TOPLEFT", 0, -184)
-    diagInfo:SetWidth(560)
-    diagInfo:SetJustifyH("LEFT")
-    panel.diagInfo = diagInfo
-    local requestSyncBtn = CreateModernButton(mem, 140, 24, "Request Guild Sync", THEME.accent)
-    requestSyncBtn:SetPoint("TOPRIGHT", -10, -180)
-    local versionsBtn = CreateModernButton(mem, 140, 24, "Members & Versions", THEME.accent)
-    versionsBtn:SetPoint("TOPRIGHT", requestSyncBtn, "BOTTOMRIGHT", 0, -4)
-    versionsBtn:SetScript("OnClick", function() UI:ShowSyncStatus() end)
-    AttachHelp(versionsBtn, "Shows which guild members run Vault Manager, which version, and whether their data was up to date when they last reported.")
+    local rNewer = MakeSettingRow(mem, "New version notices", "Tell me when a guild member runs a newer Vault Manager version.")
+    panel.newerVerNotifCb = AddRowCheck(rNewer, "A chat message when a newer version is seen.", function(cb)
+        GetUIPrefs().notifyNewerVersion = cb:GetChecked() and true or false
+    end)
+    table.insert(memItems, rNewer)
+
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2My Requests|r"))
+    local rDeliv = MakeSettingRow(mem, "Delivery preference", "Officers see this on your new requests.")
+    panel.delivDropdown = AddRowDropdown(rDeliv, 140, DELIVERY_OPTIONS, function()
+        return GetUIPrefs().deliveryPref or "NONE"
+    end, function(key)
+        GetUIPrefs().deliveryPref = (key ~= "NONE") and key or nil
+    end, "Mail: sent to you, usually with Cash on Delivery (you pay when you take it out of the mailbox). Trade: you meet the officer and pay in the trade window.")
+    table.insert(memItems, rDeliv)
+
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Sync & Diagnostics|r"))
+    local rSync = MakeSettingRow(mem, "Sync status", " ", 62)
+    rSync.desc:SetWidth(440)
+    panel.diagInfo = rSync.desc
+    local requestSyncBtn = CreateModernButton(rSync, 140, 22, "Request Guild Sync", THEME.accent)
+    requestSyncBtn:SetPoint("TOPRIGHT", -10, -8)
     requestSyncBtn:SetScript("OnClick", function()
         if VM.Comms and VM.Comms.RequestManualSync then
             local ok, waitSec = VM.Comms:RequestManualSync()
@@ -5069,10 +5194,16 @@ function UI:BuildSettingsPanel(panel)
         end
     end)
     AttachHelp(requestSyncBtn, "Asks online guild members for newer vault, request and ledger data. Data also syncs automatically when you log in. Type /vm diag for technical details.")
+    local versionsBtn = CreateModernButton(rSync, 140, 22, "Members & Versions", THEME.accent)
+    versionsBtn:SetPoint("TOPRIGHT", requestSyncBtn, "BOTTOMRIGHT", 0, -4)
+    versionsBtn:SetScript("OnClick", function() UI:ShowSyncStatus() end)
+    AttachHelp(versionsBtn, "Shows which guild members run Vault Manager, which version, and whether their data was up to date when they last reported.")
+    table.insert(memItems, rSync)
 
-    MakeSub(mem, "|cff26a6f2Local Maintenance|r", -222)
-    local resetPosBtn = CreateModernButton(mem, 156, 24, "Reset Window Position")
-    resetPosBtn:SetPoint("TOPLEFT", 0, -244)
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Local Maintenance|r"))
+    local rResetPos = MakeSettingRow(mem, "Window position", "Move the window and the minimap button back to their default place and size.")
+    local resetPosBtn = CreateModernButton(rResetPos, 110, 22, "Reset")
+    resetPosBtn:SetPoint("RIGHT", -10, 0)
     resetPosBtn:SetScript("OnClick", function()
         GetUIPrefs().windowPos = nil
         GetUIPrefs().windowHeight = nil
@@ -5081,9 +5212,11 @@ function UI:BuildSettingsPanel(panel)
         if VM.Minimap and VM.Minimap.ResetPosition then VM.Minimap:ResetPosition() end
         VM:Print("Window size/position and minimap button position reset.")
     end)
-    AttachHelp(resetPosBtn, "Moves the window back to the default position and size, and the minimap button back to its default place.")
-    local clearCacheBtn = CreateModernButton(mem, 136, 24, "Clear Local Cache", { 0.85, 0.35, 0.35, 1 })
-    clearCacheBtn:SetPoint("LEFT", resetPosBtn, "RIGHT", 10, 0)
+    table.insert(memItems, rResetPos)
+
+    local rCache = MakeSettingRow(mem, "Local cache", "Only on your client: forget cached vault contents and requests and reload them from the guild. Ledger and rules are kept.")
+    local clearCacheBtn = CreateModernButton(rCache, 110, 22, "Clear", { 0.85, 0.35, 0.35, 1 })
+    clearCacheBtn:SetPoint("RIGHT", -10, 0)
     clearCacheBtn:SetScript("OnClick", function()
         if VM.db then
             VM.db.inventory = { lastScan = 0, scannedBy = "", gold = 0, tabs = {} }
@@ -5101,79 +5234,60 @@ function UI:BuildSettingsPanel(panel)
         VM:Print("Local cache cleared (ledger, roster, and tab rules preserved). Click Request Guild Sync to reload it.")
         if VM.UI then VM.UI:RefreshAll() end
     end)
-    AttachHelp(clearCacheBtn, "Only on YOUR client: forgets the cached vault contents and requests, then reloads them from the guild. Nothing is deleted for anyone else. The Ledger and rules are kept.")
+    AttachHelp(clearCacheBtn, "Nothing is deleted for anyone else.")
+    table.insert(memItems, rCache)
+    panel.memberItems = memItems
 
     ----------------------------------------------------------------------------
     -- OFFICER SETTINGS (dimmed and locked until you are an officer)
     ----------------------------------------------------------------------------
     local off = CreateFrame("Frame", nil, content)
-    off:SetSize(728, 116)
+    off:SetSize(SET_ROW_W, 100)
     panel.officerSec = off
-    local _, offDesc = MakeHeader(off, "|cffffaa00Officer Settings|r", "", 0)
+    local _, offDesc = MakeHeader(off, "|cffffaa00Officer Settings|r", "")
     panel.officerStatus = offDesc
+    local offItems = {}
 
-    MakeSub(off, "|cff26a6f2Officer Workflow|r", -46)
-    panel.autoOpenBankCb = MakeCheck(off, "Open Vault Manager at the Guild Bank", "Opens Vault Manager automatically when you open the Guild Bank: on Requests when orders are waiting, otherwise on Vault & Requests. When off, a small reminder pop-up is shown instead.", function(cb)
+    local rAuto = MakeSettingRow(off, "Open at the Guild Bank", "Open Vault Manager automatically at the Guild Bank (on Requests when orders are waiting). Off: a small reminder instead.")
+    panel.autoOpenBankCb = AddRowCheck(rAuto, "Open Vault Manager when you open the Guild Bank.", function(cb)
         GetUIPrefs().autoOpenAtBank = cb:GetChecked() and true or false
     end)
-    panel.autoOpenBankCb:SetPoint("TOPLEFT", 0, -68)
-    panel.whisperCb = MakeCheck(off, "Whisper members about status", "Sends members (or their online alt) a whisper when their request is approved, ready, sent or declined. Payment messages after a trade are always sent.", function(cb)
+    table.insert(offItems, rAuto)
+
+    local rWhisper = MakeSettingRow(off, "Whisper members about status", "Whisper members (or their online alt) when a request is approved, ready, sent or declined. Payment messages after a trade are always sent.")
+    panel.whisperCb = AddRowCheck(rWhisper, "Status whispers to members.", function(cb)
         GetUIPrefs().memberWhispers = cb:GetChecked() and true or false
     end)
-    panel.whisperCb:SetPoint("TOPLEFT", 270, -68)
-    panel.autoMailCb = MakeCheck(off, "Fill next mail after Send", "At the mailbox: after you click Send, the next member's prepared orders are filled in automatically. You still click Send yourself.", function(cb)
+    table.insert(offItems, rWhisper)
+
+    local rMail = MakeSettingRow(off, "Fill next mail after Send", "At the mailbox: the next member's prepared orders are filled in after you click Send. You still click Send yourself.")
+    panel.autoMailCb = AddRowCheck(rMail, "Fill the next mail automatically.", function(cb)
         GetUIPrefs().autoFillNextMail = cb:GetChecked() and true or false
     end)
-    panel.autoMailCb:SetPoint("TOPLEFT", 510, -68)
+    table.insert(offItems, rMail)
+    panel.officerItems = offItems
     panel.officerControls = { panel.autoOpenBankCb, panel.whisperCb, panel.autoMailCb }
 
     ----------------------------------------------------------------------------
     -- GUILD CONFIGURATION (Guild Master / officer rank only)
     ----------------------------------------------------------------------------
     local adm = CreateFrame("Frame", nil, content)
-    adm:SetSize(728, 100)
+    adm:SetSize(SET_ROW_W, 100)
     panel.adminSec = adm
-    local admTitle = MakeSub(adm, "|cff26a6f2Guild Configuration|r  |cff999999(Guild Master and the guild's officer rank)|r", 0)
-    panel.adminNote = adm:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    panel.adminNote:SetPoint("TOPLEFT", admTitle, "BOTTOMLEFT", 0, -3)
-    panel.adminNote:SetWidth(700)
-    panel.adminNote:SetJustifyH("LEFT")
-    panel.adminNote:SetText("These settings apply to the whole guild and are shared with every member automatically.")
+    local _, admDesc = MakeHeader(adm, "|cff26a6f2Guild Configuration|r", "")
+    panel.adminNote = admDesc
+    local admItems = {}
 
-    local ruleTitle = adm:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    ruleTitle:SetPoint("TOPLEFT", 0, -38)
-    ruleTitle:SetText("Guild Bank tab rules")
-    local ruleHelp = adm:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    ruleHelp:SetPoint("LEFT", ruleTitle, "RIGHT", 8, 0)
-    ruleHelp:SetText("Free-for-All: members pay nothing (100% value still counts in the Ledger).  % of AH: members pay this share of the AH price (min 1g), the rest is a guild subsidy.  Locked: no requests.")
-    ruleHelp:SetWidth(560)
-    ruleHelp:SetJustifyH("LEFT")
-    panel.ruleTitle = ruleTitle
-
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Guild Bank tab rules|r  |cff888888Free-for-All: members pay nothing (100% still counts in the Ledger) · % of AH: members pay a share (min 1g) · Locked: no requests|r"))
     panel.tabRuleRows = {}
-    for i = 1, 6 do
-        local r = CreateFrame("Frame", nil, adm, "BackdropTemplate")
-        r:SetSize(716, 25)
+    for i = 1, 8 do
+        local r = MakeSettingRow(adm, "Tab " .. i, " ")
         r.tabIndex = i
-        ApplyModernBackdrop(r, (i % 2 == 0) and THEME.rowEven or THEME.rowOdd, { 0, 0, 0, 0 })
-        r.label = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        r.label:SetPoint("LEFT", 10, 0)
-        r.label:SetWidth(96)
-        r.label:SetJustifyH("LEFT")
-        r.freeBtn = CreateModernButton(r, 80, 20, "Free-for-All")
-        r.freeBtn:SetPoint("LEFT", 110, 0)
-        r.pctBtn = CreateModernButton(r, 68, 20, "% of AH")
-        r.pctBtn:SetPoint("LEFT", 194, 0)
-        r.pctBox = CreateModernEditBox(r, 36, 20, true)
-        r.pctBox:SetPoint("LEFT", 266, 0)
-        r.pctBox:SetText("50")
-        r.lockBtn = CreateModernButton(r, 62, 20, "Locked")
-        r.lockBtn:SetPoint("LEFT", 306, 0)
-        r.saveBtn = CreateModernButton(r, 62, 20, "Save", THEME.accent)
-        r.saveBtn:SetPoint("LEFT", 374, 0)
-        AttachHelp(r.saveBtn, "Saves the rule for this tab and shares it with the guild. Prices of requests that are already approved do not change.")
-        r.renameBtn = CreateModernButton(r, 60, 20, "Rename")
-        r.renameBtn:SetPoint("LEFT", 442, 0)
+        r.label:SetWidth(300)
+        r.desc:SetWidth(330)
+        r.status = r.desc
+        r.renameBtn = CreateModernButton(r, 74, 22, "Rename")
+        r.renameBtn:SetPoint("RIGHT", -10, 0)
         r.renameBtn:SetScript("OnClick", function()
             if not VM:IsOfficer() or not StaticPopup_Show then return end
             local dlg = StaticPopup_Show("VAULTMANAGER_RENAME_TAB", tostring(r.tabIndex))
@@ -5186,67 +5300,77 @@ function UI:BuildSettingsPanel(panel)
             GameTooltip:Show()
         end)
         r.renameBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
-        r.status = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        r.status:SetPoint("LEFT", 508, 0)
-        r.status:SetWidth(200)
-        r.status:SetJustifyH("LEFT")
-        r.freeBtn:SetScript("OnClick", function() if VM:IsAdmin() then r.selectedMode = "FREE"; UI:RefreshSettings() end end)
-        r.pctBtn:SetScript("OnClick", function() if VM:IsAdmin() then r.selectedMode = "PERCENT"; UI:RefreshSettings() end end)
-        r.lockBtn:SetScript("OnClick", function() if VM:IsAdmin() then r.selectedMode = "LOCKED"; UI:RefreshSettings() end end)
+        r.saveBtn = CreateModernButton(r, 56, 22, "Save", THEME.accent)
+        r.saveBtn:SetPoint("RIGHT", r.renameBtn, "LEFT", -6, 0)
+        AttachHelp(r.saveBtn, "Saves the rule for this tab and shares it with the guild. Prices of requests that are already approved do not change.")
+        r.pctBox = CreateModernEditBox(r, 40, 22, true)
+        r.pctBox:SetPoint("RIGHT", r.saveBtn, "LEFT", -18, 0)
+        r.pctBox:SetText("50")
+        r.pctSign = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        r.pctSign:SetPoint("LEFT", r.pctBox, "RIGHT", 3, 0)
+        r.pctSign:SetText("%")
+        r.modeDropdown = CreateModernDropdown(r, 120, 22, "Free-for-All")
+        r.modeDropdown:SetPoint("RIGHT", r.pctBox, "LEFT", -8, 0)
+        r.modeDropdown:SetScript("OnClick", function(selfBtn)
+            if not VM:IsAdmin() then return end
+            UI:OpenChoiceMenu(selfBtn, RULE_OPTIONS, r.selectedMode, function(key)
+                r.selectedMode = key
+                UI:RefreshSettings()
+            end)
+        end)
         local function SaveRule()
             if not VM:IsAdmin() then return end
             local pct = tonumber(r.pctBox:GetText()) or 50
             if pct <= 0 then pct = 50; r.pctBox:SetText("50") end
             r.userEditedPct = false
             VM:SetTabRule(r.tabIndex, r.selectedMode or "FREE", pct)
+            UI:RefreshSettings()
         end
         r.saveBtn:SetScript("OnClick", SaveRule)
-        r.pctBox:SetScript("OnTextChanged", function() if VM:IsAdmin() then r.userEditedPct = true end end)
+        r.pctBox:SetScript("OnTextChanged", function(selfBox, userInput)
+            if userInput and VM:IsAdmin() then r.userEditedPct = true; UI:RefreshSettings() end
+        end)
         r.pctBox:SetScript("OnEnterPressed", function(selfBox) selfBox:ClearFocus(); SaveRule() end)
         r:Hide()
         panel.tabRuleRows[i] = r
+        table.insert(admItems, r)
     end
-    local unpurchasedNote = adm:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    unpurchasedNote:SetJustifyH("LEFT")
-    unpurchasedNote:Hide()
-    panel.unpurchasedNote = unpurchasedNote
+    local unpurchased = MakeSettingRow(adm, "Not purchased", nil, 24)
+    unpurchased.label:SetFontObject("GameFontDisableSmall")
+    panel.unpurchasedNote = unpurchased
+    table.insert(admItems, unpurchased)
 
-    -- Officer ranks + guild reset (positioned below the tab rules)
-    local admLower = CreateFrame("Frame", nil, adm)
-    admLower:SetSize(716, 140)
-    panel.adminLower = admLower
-    local rankTitle = admLower:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    rankTitle:SetPoint("TOPLEFT", 0, 0)
-    rankTitle:SetText("Officer ranks")
-    local rankHelp = admLower:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    rankHelp:SetPoint("LEFT", rankTitle, "RIGHT", 8, 0)
-    rankHelp:SetWidth(600)
-    rankHelp:SetJustifyH("LEFT")
-    rankHelp:SetText("Tick extra ranks (e.g. Raid Leader, Officer Alt) that may approve, withdraw and manage the Ledger. They cannot change these settings.")
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Officer ranks|r"))
+    local rRanks = MakeSettingRow(adm, "Extra officer ranks", "These ranks may approve, withdraw and manage the Ledger. They cannot change Guild Configuration. Withdrawing still needs the rank's Guild Bank rights in WoW.", 70)
+    rRanks.desc:SetWidth(300)
     panel.rankChecks = {}
     for i = 1, 10 do
-        local cb = CreateFrame("CheckButton", nil, admLower, "UICheckButtonTemplate")
+        local cb = CreateFrame("CheckButton", nil, rRanks, "UICheckButtonTemplate")
         cb:SetSize(20, 20)
-        cb:SetPoint("TOPLEFT", ((i - 1) % 5) * 143, -20 - math.floor((i - 1) / 5) * 22)
+        local col, rowN = (i - 1) % 3, math.floor((i - 1) / 3)
+        cb:SetPoint("TOPLEFT", 330 + col * 128, -6 - rowN * 20)
         cb.label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         cb.label:SetPoint("LEFT", cb, "RIGHT", 2, 0)
-        cb.label:SetWidth(118)
+        cb.label:SetWidth(104)
         cb.label:SetJustifyH("LEFT")
         cb:SetScript("OnClick", function(selfCb)
             if not selfCb.rankIndex then return end
             VM:SetOfficerRank(selfCb.rankIndex, selfCb:GetChecked() and true or false)
             UI:RefreshSettings()
         end)
-        AttachHelp(cb, "Members of this rank get the officer functions in Vault Manager. Withdrawing still needs the rank's Guild Bank rights in WoW. The Guild Master and the 2nd rank always have full access.")
+        AttachHelp(cb, "Members of this rank get the officer functions in Vault Manager. The Guild Master and the guild's officer rank always have full access.")
         cb:Hide()
         panel.rankChecks[i] = cb
     end
+    panel.rankRow = rRanks
+    table.insert(admItems, rRanks)
 
-    local resetTitle = admLower:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    resetTitle:SetPoint("TOPLEFT", 0, -78)
-    resetTitle:SetText("Guild-wide reset")
-    local resetGuildBtn = CreateModernButton(admLower, 132, 24, "Reset Guild Data...", { 0.85, 0.20, 0.20, 1 })
-    resetGuildBtn:SetPoint("TOPLEFT", 0, -96)
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Maintenance|r"))
+    local rReset = MakeSettingRow(adm, "Guild-wide reset", " ")
+    rReset.desc:SetWidth(440)
+    panel.maintDesc = rReset.desc
+    local resetGuildBtn = CreateModernButton(rReset, 132, 22, "Reset Guild Data...", { 0.85, 0.20, 0.20, 1 })
+    resetGuildBtn:SetPoint("RIGHT", -10, 0)
     resetGuildBtn:SetScript("OnClick", function(selfBtn)
         if not selfBtn:IsEnabled() then return end
         local pending = VM:GetPendingReset()
@@ -5258,11 +5382,19 @@ function UI:BuildSettingsPanel(panel)
     end)
     AttachHelp(resetGuildBtn, "Clears the Ledger, requests and vault data for EVERY member and rebuilds them from the Guild Bank logs on the next scan. Tab rules, officer ranks and alt links are kept. Needs the Guild Master's approval.")
     panel.resetGuildBtn = resetGuildBtn
-    local maintDesc = admLower:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    maintDesc:SetPoint("LEFT", resetGuildBtn, "RIGHT", 10, 0)
-    maintDesc:SetWidth(560)
-    maintDesc:SetJustifyH("LEFT")
-    panel.maintDesc = maintDesc
+    table.insert(admItems, rReset)
+    panel.adminItems = admItems
+end
+
+local function StyleRowControl(ctrl, enabled)
+    if not ctrl then return end
+    if enabled then
+        if ctrl.Enable then ctrl:Enable() end
+        ctrl:SetAlpha(1)
+    else
+        if ctrl.Disable then ctrl:Disable() end
+        ctrl:SetAlpha(0.5)
+    end
 end
 
 function UI:RefreshSettings()
@@ -5272,62 +5404,47 @@ function UI:RefreshSettings()
 
     local uiPrefs = GetUIPrefs()
     local isOfficer = VM:IsOfficer()
-    local isOff = VM:IsAdmin()   -- guild configuration: Guild Master + officer rank
+    local isAdmin = VM:IsAdmin()   -- guild configuration: Guild Master + officer rank
 
     -- Member settings
-    if panel.UpdateScaleButtons then panel.UpdateScaleButtons() end
+    if panel.scaleDropdown then panel.scaleDropdown:Update() end
+    if panel.delivDropdown then panel.delivDropdown:Update() end
     if panel.minimapCb then panel.minimapCb:SetChecked(not (VM.db and VM.db.minimap and VM.db.minimap.hide == true)) end
     if panel.legacyFilterCb then panel.legacyFilterCb:SetChecked(uiPrefs.showLegacyRanking ~= false) end
     if panel.chatNotifCb then panel.chatNotifCb:SetChecked(uiPrefs.enableChatNotifications ~= false) end
     if panel.newerVerNotifCb then panel.newerVerNotifCb:SetChecked(uiPrefs.notifyNewerVersion ~= false) end
-    if panel.delivMailBtn then
-        local pref = uiPrefs.deliveryPref
-        for _, pair in ipairs({ { panel.delivMailBtn, "MAIL" }, { panel.delivTradeBtn, "TRADE" } }) do
-            local btn, v = pair[1], pair[2]
-            if pref == v then
-                btn.customBg = { 0.15, 0.28, 0.42, 1 }
-                btn:SetBackdropColor(0.15, 0.28, 0.42, 1)
-                btn.label:SetTextColor(1, 0.82, 0)
-            else
-                btn.customBg = nil
-                btn:SetBackdropColor(THEME.btnBg[1], THEME.btnBg[2], THEME.btnBg[3], 1)
-                btn.label:SetTextColor(0.75, 0.75, 0.75)
-            end
-        end
-    end
     if panel.diagInfo then
         local gKey = VM:GetActiveGuildKey() or "None"
         local inv = VM.db and VM.db.inventory
         local lastScan = inv and inv.lastScan or 0
-        local scanTimeStr = lastScan > 0 and date("%d/%m %H:%M", lastScan) or "Never"
-        local scanBy = (inv and (inv.lastScanBy or inv.scannedBy)) or "None"
-        -- Sync compatibility instead of a bare protocol number: who else runs Vault Manager and who is outdated
+        local scanTimeStr = lastScan > 0 and date("%d/%m %H:%M", lastScan) or "never"
+        local scanBy = (inv and (inv.lastScanBy or inv.scannedBy)) or "-"
         local syncLine
         local seen, outdated = 0, {}
         if VM.Comms and VM.Comms.GetPeerCompatibility then seen, outdated = VM.Comms:GetPeerCompatibility() end
         if seen == 0 then
-            syncLine = "Sync: |cff999999no other members with Vault Manager seen yet this session|r"
+            syncLine = "|cff999999No other members with Vault Manager seen yet this session.|r"
         elseif #outdated == 0 then
-            syncLine = string.format("Sync: |cff44dd77%d member(s) with Vault Manager seen recently, all compatible|r", seen)
+            syncLine = string.format("|cff44dd77%d member(s) with Vault Manager seen recently, all on your version or newer.|r", seen)
         else
             local names = {}
             for i = 1, math.min(3, #outdated) do names[i] = outdated[i] end
             if #outdated > 3 then table.insert(names, string.format("+%d more", #outdated - 3)) end
-            syncLine = string.format("Sync: %d member(s) seen recently, |cffff8844%d on an older version (%s) — see Members & Versions|r",
-                seen, #outdated, table.concat(names, ", "))
+            syncLine = string.format("|cffff8844%d of %d on an older version (%s).|r", #outdated, seen, table.concat(names, ", "))
         end
-        panel.diagInfo:SetText(string.format("Version: |cffffffffv%s|r (build %s)  |  Guild: |cffffffff%s|r  |  Last bank scan: |cffffffff%s|r (%s)\n%s",
-            VM:GetAddonVersion(), tostring(VM.BUILD or "-"), gKey, scanBy, scanTimeStr, syncLine))
+        local build = VM.BUILD and (" |cffffaa00" .. (VM.BUILD:match("^(%S+)") or "") .. "|r") or ""
+        panel.diagInfo:SetText(string.format("|cffccccccv%s%s · Guild: %s · Vault scanned %s by %s|r\n%s",
+            VM:GetAddonVersion(), build, gKey, scanTimeStr, scanBy, syncLine))
     end
 
     -- Officer settings: dimmed and locked until you are an officer
     if panel.officerStatus then
-        if isOff then
-            panel.officerStatus:SetText("|cff44dd77You have full officer access (Guild Master / officer rank).|r")
+        if isAdmin then
+            panel.officerStatus:SetText("|cff44dd77Your officer workflow. You have full access (Guild Master / officer rank).|r")
         elseif isOfficer then
-            panel.officerStatus:SetText("|cff44dd77Officer workflow available.|r |cff999999Guild configuration below needs the Guild Master or the guild's officer rank.|r")
+            panel.officerStatus:SetText("|cff44dd77Your officer workflow.|r |cff999999Guild Configuration below needs the Guild Master or the guild's officer rank.|r")
         else
-            panel.officerStatus:SetText("|cffff8844Read-only: these settings are available to officers. Ask an officer if you need a change.|r")
+            panel.officerStatus:SetText("|cffff8844Read-only: these settings are available to officers.|r")
         end
     end
     panel.officerSec:SetAlpha(isOfficer and 1 or 0.45)
@@ -5338,32 +5455,34 @@ function UI:RefreshSettings()
     if panel.whisperCb then panel.whisperCb:SetChecked(uiPrefs.memberWhispers ~= false) end
     if panel.autoMailCb then panel.autoMailCb:SetChecked(uiPrefs.autoFillNextMail ~= false) end
 
-    panel.adminSec:SetAlpha(isOff and 1 or 0.45)
+    -- Guild configuration
+    panel.adminSec:SetAlpha(isAdmin and 1 or 0.45)
     if panel.adminNote then
-        panel.adminNote:SetText(isOff and "These settings apply to the whole guild and are shared with every member automatically."
+        panel.adminNote:SetText(isAdmin and "Applies to the whole guild and is shared with every member automatically. Only the Guild Master and the guild's officer rank can change it."
             or "|cffff8844Locked: only the Guild Master and the guild's officer rank can change these settings.|r")
     end
-
     if panel.resetGuildBtn then
-        ApplyButtonState(panel.resetGuildBtn, isOff and "active" or "disabled")
+        ApplyButtonState(panel.resetGuildBtn, isAdmin and "active" or "disabled")
         local pending = VM:GetPendingReset()
         if pending then
-            panel.maintDesc:SetText(string.format("|cffffaa00Reset requested by %s — waiting for Guild Master approval.|r", pending.by or "?"))
+            panel.maintDesc:SetText(string.format("|cffffaa00Reset requested by %s, waiting for the Guild Master's approval.|r", pending.by or "?"))
         else
-            panel.maintDesc:SetText("Step 1: the Guild Master or officer rank requests it (type RESET). Step 2: the Guild Master approves it (type RESET).")
+            panel.maintDesc:SetText("Clears Ledger, requests and vault for everyone. Requested by the Guild Master or officer rank (type RESET), approved by the Guild Master (type RESET).")
         end
     end
 
     if panel.rankChecks then
         local ranks = VM:GetGuildRankList()
+        local shown = 0
         for i, cb in ipairs(panel.rankChecks) do
             local r = ranks[i]
             if r then
+                shown = shown + 1
                 cb.rankIndex = r.index
                 local fixed = VM:IsAdminRank(r.index)
                 cb.label:SetText(r.name .. (fixed and " |cff888888(always)|r" or ""))
                 cb:SetChecked(VM:IsOfficerRank(r.index))
-                local editable = isOff and not fixed
+                local editable = isAdmin and not fixed
                 if cb.SetEnabled then cb:SetEnabled(editable) end
                 cb.label:SetTextColor(editable and 1 or 0.6, editable and 1 or 0.6, editable and 1 or 0.6)
                 cb:Show()
@@ -5372,121 +5491,82 @@ function UI:RefreshSettings()
                 cb:Hide()
             end
         end
-    end
-
-    local function StyleButton(btn, isActive, activeBg, activeBorder, activeText)
-        if not isOff then
-            btn.customBg = nil
-            btn:Disable()
-            btn:SetBackdropColor(THEME.btnDisabled[1], THEME.btnDisabled[2], THEME.btnDisabled[3], 0.4)
-            btn:SetBackdropBorderColor(THEME.border[1], THEME.border[2], THEME.border[3], 0.4)
-            btn.label:SetTextColor(0.4, 0.4, 0.4)
-        elseif isActive then
-            btn.customBg = activeBg
-            btn:Enable()
-            btn:SetBackdropColor(activeBg[1], activeBg[2], activeBg[3], 1)
-            SetButtonAccent(btn, activeBorder)
-            btn.label:SetTextColor(activeText[1], activeText[2], activeText[3])
-        else
-            btn.customBg = nil
-            btn:Enable()
-            btn:SetBackdropColor(THEME.btnBg[1], THEME.btnBg[2], THEME.btnBg[3], 1)
-            SetButtonAccent(btn, THEME.border)
-            btn.label:SetTextColor(0.6, 0.6, 0.6)
+        if panel.rankRow then
+            panel.rankRow:SetHeight(math.max(56, 12 + math.ceil(shown / 3) * 20))
         end
     end
 
-    -- Tab rule rows (inside Guild Configuration)
-    local y = 60
+    -- Tab rule rows
     local unpurchasedTabs = {}
-    for i = 1, 6 do
+    for i = 1, 8 do
         local r = panel.tabRuleRows[i]
-        if not VM:IsTabPurchased(i) then
+        if i > 6 or not VM:IsTabPurchased(i) then
             r:Hide()
-            table.insert(unpurchasedTabs, i)
+            if i <= 6 then table.insert(unpurchasedTabs, i) end
         else
-            r:ClearAllPoints()
-            r:SetPoint("TOPLEFT", 0, -y)
             r:Show()
-            y = y + 27
-
             local rule = VM:GetTabRule(i)
+            local mode = rule.mode or "FREE"
             r.label:SetText(VM:FormatTabLabel(i))
             local pend = VM:GetPendingTabRename(i)
             r.renameBtn.tooltipText = pend
-                and string.format("Rename to \"%s\" suggested by %s — waiting for the Guild Master at the Guild Bank. Click to change or remove the suggestion.", pend.name, pend.by or "?")
+                and string.format("Rename to \"%s\" suggested by %s, waiting for the Guild Master at the Guild Bank. Click to change or remove the suggestion.", pend.name, pend.by or "?")
                 or "Suggest a new name for this tab. The Guild Master is asked to approve it when they open the Guild Bank."
             r.renameBtn:SetText(pend and "Pending" or "Rename")
-            if isOfficer then r.renameBtn:Enable() else r.renameBtn:Disable() end
+            StyleRowControl(r.renameBtn, isOfficer)
+
+            if not r.selectedMode then r.selectedMode = mode end
             if not r.userEditedPct then r.pctBox:SetText(tostring(rule.percent or 50)) end
-            if not r.selectedMode then r.selectedMode = rule.mode or "FREE" end
+            local selMode = r.selectedMode
+            r.modeDropdown:SetText(OptionLabel(RULE_OPTIONS, selMode))
+            StyleRowControl(r.modeDropdown, isAdmin)
 
-            local mode = rule.mode or "FREE"
-            local byStr = (rule.updatedBy and rule.updatedBy ~= "") and (" (set by " .. rule.updatedBy .. ")") or ""
+            local showPct = (selMode == "PERCENT")
+            r.pctBox:SetShown(showPct)
+            r.pctSign:SetShown(showPct)
+            if showPct then StyleRowControl(r.pctBox, isAdmin) else r.pctBox:ClearFocus() end
+
+            local pctNow = tonumber(r.pctBox:GetText()) or rule.percent or 50
+            local dirty = (selMode ~= mode) or (selMode == "PERCENT" and pctNow ~= (rule.percent or 50))
+            StyleRowControl(r.saveBtn, isAdmin and dirty)
+
+            local byStr = (rule.updatedBy and rule.updatedBy ~= "") and (" · set by " .. rule.updatedBy) or ""
+            local activeTxt
             if mode == "LOCKED" then
-                r.status:SetText(string.format("|cffff5555ACTIVE: Locked%s|r", byStr))
+                activeTxt = "|cffff5555Active: Locked|r"
             elseif mode == "PERCENT" then
-                r.status:SetText(string.format("|cffffcc33ACTIVE: %d%% of AH%s|r", rule.percent or 50, byStr))
+                activeTxt = string.format("|cffffcc33Active: %d%% of AH|r", rule.percent or 50)
             else
-                r.status:SetText(string.format("|cff44dd77ACTIVE: Free-for-All%s|r", byStr))
+                activeTxt = "|cff44dd77Active: Free-for-All|r"
             end
-
-            local selMode = r.selectedMode or mode
-            StyleButton(r.freeBtn, selMode == "FREE", { 0.10, 0.28, 0.18, 1 }, { 0.20, 0.80, 0.40, 1 }, { 0.3, 0.9, 0.5 })
-            StyleButton(r.pctBtn, selMode == "PERCENT", { 0.32, 0.26, 0.10, 1 }, { 0.90, 0.70, 0.20, 1 }, { 1, 0.85, 0.2 })
-            StyleButton(r.lockBtn, selMode == "LOCKED", { 0.32, 0.12, 0.12, 1 }, { 0.90, 0.30, 0.30, 1 }, { 1, 0.4, 0.4 })
-            if not isOff then
-                r.saveBtn.customBg = nil
-                r.saveBtn:Disable()
-                r.saveBtn:SetBackdropColor(THEME.btnDisabled[1], THEME.btnDisabled[2], THEME.btnDisabled[3], 0.4)
-                r.saveBtn:SetBackdropBorderColor(THEME.border[1], THEME.border[2], THEME.border[3], 0.4)
-                r.saveBtn.label:SetTextColor(0.4, 0.4, 0.4)
-            else
-                r.saveBtn.customBg = THEME.accent
-                r.saveBtn:Enable()
-                r.saveBtn:SetBackdropColor(THEME.accent[1], THEME.accent[2], THEME.accent[3], 1)
-                SetButtonAccent(r.saveBtn, THEME.accent)
-                r.saveBtn.label:SetTextColor(1, 1, 1)
-            end
-            if isOff and selMode == "PERCENT" then
-                r.pctBox:Enable()
-                r.pctBox:SetBackdropColor(0.05, 0.06, 0.08, 1)
-                r.pctBox:SetBackdropBorderColor(THEME.accent[1], THEME.accent[2], THEME.accent[3], 1)
-                r.pctBox:SetAlpha(1.0)
-            else
-                r.pctBox:ClearFocus()
-                r.pctBox:Disable()
-                r.pctBox:SetBackdropColor(0.05, 0.06, 0.08, 0.4)
-                r.pctBox:SetBackdropBorderColor(THEME.border[1], THEME.border[2], THEME.border[3], 0.3)
-                r.pctBox:SetAlpha(0.4)
-            end
+            r.status:SetText(activeTxt .. "|cff888888" .. byStr .. (dirty and " · |cffffaa00not saved|r" or "") .. "|r")
         end
     end
-    if #unpurchasedTabs > 0 and panel.unpurchasedNote then
-        panel.unpurchasedNote:ClearAllPoints()
-        panel.unpurchasedNote:SetPoint("TOPLEFT", 4, -(y + 2))
-        panel.unpurchasedNote:SetText(string.format("|cff888888%s: not purchased (buy them in the Guild Bank to set rules)|r", FormatTabRange(unpurchasedTabs)))
+    if #unpurchasedTabs > 0 then
+        panel.unpurchasedNote.label:SetText(string.format("|cff888888%s: not purchased (buy them in the Guild Bank to set rules)|r", FormatTabRange(unpurchasedTabs)))
         panel.unpurchasedNote:Show()
-        y = y + 20
-    elseif panel.unpurchasedNote then
+    else
         panel.unpurchasedNote:Hide()
     end
-    panel.adminLower:ClearAllPoints()
-    panel.adminLower:SetPoint("TOPLEFT", 0, -(y + 12))
-    local admHeight = y + 12 + 130
-    panel.adminSec:SetHeight(admHeight)
 
-    -- Stack the sections in the scroll area
+    -- Stack everything in the scroll area
+    local memH = StackRows(panel.memberItems, 30)
+    panel.memberSec:SetHeight(memH)
+    local offH = StackRows(panel.officerItems, 30)
+    panel.officerSec:SetHeight(offH)
+    local admH = StackRows(panel.adminItems, 30)
+    panel.adminSec:SetHeight(admH)
+
     local top = 4
     panel.memberSec:ClearAllPoints()
     panel.memberSec:SetPoint("TOPLEFT", 6, -top)
-    top = top + panel.memberSec:GetHeight() + 10
+    top = top + memH + 16
     panel.officerSec:ClearAllPoints()
     panel.officerSec:SetPoint("TOPLEFT", 6, -top)
-    top = top + panel.officerSec:GetHeight() + 4
+    top = top + offH + 16
     panel.adminSec:ClearAllPoints()
     panel.adminSec:SetPoint("TOPLEFT", 6, -top)
-    top = top + admHeight + 10
+    top = top + admH + 10
     panel.scroll.content:SetHeight(top)
 end
 
