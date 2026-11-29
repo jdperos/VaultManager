@@ -1043,6 +1043,7 @@ function Comms:OnMessageReceived(msg, sender)
             local isOwnCancel = existing and isOwn and VM:IsSameCharacter(existing.requester, sender)
                 and (existing.status == "PENDING" or existing.status == "APPROVED")
                 and req.status == "REJECTED" and req.completedMethod == "CANCELLED"
+                and not (VM.Fulfillment and VM.Fulfillment:GetActiveClaim(existing))
             if not isNewOwn and not isOwnCancel then return end
         end
         -- Withdraw claims (APPROVED + preparedBy) racing in the same second: lowest name wins everywhere
@@ -1401,6 +1402,7 @@ function Comms:OnMessageReceived(msg, sender)
         end
         if tx.id ~= "" and (not existing or tx.updatedAt > (existing.updatedAt or existing.timestamp or 0)) then
             VM.db.ledger[tx.id] = tx
+            if VM.Ledger and VM.Ledger.InvalidateRequestIndex then VM.Ledger:InvalidateRequestIndex() end
             MarkDataReceived()
             ScheduleUIRefresh()
         end
@@ -1606,6 +1608,8 @@ function Comms:BroadcastMains(sinceTs)
 end
 
 function Comms:BroadcastTransaction(tx)
+    -- Every local Ledger change is broadcast: drop derived per-request caches
+    if VM.Ledger and VM.Ledger.InvalidateRequestIndex then VM.Ledger:InvalidateRequestIndex() end
     if not tx or tx.type == "SUMMARY" or tx.isDerived then return end
 
     local maxLen = GetMaxPayloadLen()

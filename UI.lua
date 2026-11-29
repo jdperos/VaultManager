@@ -68,7 +68,7 @@ local THEME = {
 
 if StaticPopupDialogs then
     StaticPopupDialogs["VAULTMANAGER_WRITEOFF"] = {
-        text = "Write off this prepared request?\n\n%s\n\n100%% of the value will be charged to departed officer %s (Legacy Member).",
+        text = "Write off this prepared request?\n\n%s\n\n100%% of the value will be charged to %s, who left the guild or is no longer an officer.",
         button1 = "Write Off",
         button2 = "Cancel",
         OnAccept = function(self, data)
@@ -3289,7 +3289,7 @@ function UI:RefreshRequests()
                     row:SetPoint("TOPLEFT", 4, -y)
                     row:Show()
 
-                    local prepLeftGuild = (req.status == "PREPARED" and req.preparedBy and req.preparedBy ~= "" and VM:IsLegacyMember(req.preparedBy))
+                    local prepLeftGuild = (req.status == "PREPARED" and VM.Fulfillment:IsPreparerGone(req))
                     local statusLabel = statusColors[req.status] or req.status
                     if req.status == "REJECTED" and req.completedMethod == "CANCELLED" then
                         statusLabel = "|cffff8844CANCELLED|r"
@@ -3306,7 +3306,7 @@ function UI:RefreshRequests()
                         local catLbl = (VM.Ledger and VM.Ledger.GetGuildCategoryLabel and VM.Ledger:GetGuildCategoryLabel(req.guildCategory)) or "Raid"
                         local catTag = string.format(" |cff26a6f2[%s]|r", catLbl)
                         local reasonTxt = (req.reason and req.reason ~= "") and (" — " .. req.reason) or ""
-                        local leftTag = prepLeftGuild and " |cffff4444[OFFICER LEFT]|r" or ""
+                        local leftTag = prepLeftGuild and " |cffff4444[OFFICER GONE]|r" or ""
                         row.info:SetText(string.format("[%s]  %s  —  |cffffd700Gold Request:|r%s %s|cffcccccc%s|r%s",
                             statusLabel,
                             VM:ColorizeName(req.requester),
@@ -3329,7 +3329,7 @@ function UI:RefreshRequests()
                             priceNote = string.format("  |cffaaaaaa(%s)|r", VM:FormatMoney(reqTotal))
                         end
 
-                        local leftTag = prepLeftGuild and " |cffff4444[OFFICER LEFT]|r" or ""
+                        local leftTag = prepLeftGuild and " |cffff4444[OFFICER GONE]|r" or ""
                         row.info:SetText(string.format("[%s]  %s  —  %dx %s%s%s%s",
                             statusLabel,
                             VM:ColorizeName(req.requester),
@@ -3450,7 +3450,7 @@ function UI:RefreshRequests()
                         end
                     elseif req.status == "PREPARED" and isOff then
                         if prepLeftGuild then
-                            AddBtn("Write Off", "WRITEOFF", "active", THEME.red, "Officer left the guild. Write off and charge 100% value to the departed officer.")
+                            AddBtn("Write Off", "WRITEOFF", "active", THEME.red, "The officer who withdrew this left the guild or is no longer an officer. Write off and charge 100% value to them.")
                             AddBtn("Release", "RELEASE", "active", THEME.border, "Return this order to APPROVED (if the items were put back in the bank).")
                         elseif IsSameOfficerName(req.preparedBy, me) then
                             local started = VM.Fulfillment.fulfillStarted[req.id]

@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.1-dev.11 (2026-11-29)"
+VM.BUILD = "1.5.1-dev.12 (2026-11-29)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -1071,8 +1071,31 @@ function VM:HasPriceAddon()
     return false
 end
 
+-- Prices from the auction addons are remembered for 30s (missing prices for 5s): Ledger and
+-- Ranking value every entry, often the same item hundreds of times per refresh.
+local priceCache = {}
+local priceCacheCount = 0
+local PRICE_TTL, PRICE_MISS_TTL = 30, 5
+local LookupItemAHPrice
+
 function VM:GetItemAHPrice(itemID, itemLink)
     if not itemID or itemID == 0 then return nil end
+    local key = tostring(itemID) .. "|" .. tostring(itemLink or "")
+    local now = (GetTime and GetTime()) or 0
+    local hit = priceCache[key]
+    if hit and now < hit.untilT then
+        return hit.price or nil
+    end
+    local price = LookupItemAHPrice(itemID, itemLink)
+    if not hit then
+        priceCacheCount = priceCacheCount + 1
+        if priceCacheCount > 2000 then priceCache, priceCacheCount = {}, 1 end
+    end
+    priceCache[key] = { price = price or false, untilT = now + (price and PRICE_TTL or PRICE_MISS_TTL) }
+    return price
+end
+
+LookupItemAHPrice = function(itemID, itemLink)
 
     -- 1. TradeSkillMaster (TSM_API)
     if TSM_API and TSM_API.GetCustomPriceValueFromItemString then

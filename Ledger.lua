@@ -391,16 +391,44 @@ function Ledger:RecordPayment(payerName, copperAmount, holderName, method, note,
 end
 
 -- Payments + debt write-offs recorded against a request (used to compute what a member still owes)
-function Ledger:GetSettledForRequest(reqID)
-    if not reqID or not VM.db or not VM.db.ledger then return 0 end
-    local total = 0
-    for _, tx in pairs(VM.db.ledger) do
-        if tx and not tx.deleted and tx.fulfillmentId == reqID and tx.type == "IN"
-            and (tx.source == "PAYMENT" or tx.source == "DEBT_WRITEOFF") then
-            total = total + (tx.unitPriceAtTime or 0) * (tx.count or 1)
+-- Per-request index of the Ledger in one pass: payments + write-offs (settled), and the request
+-- charge (active / cancelled). Rebuilt at most once per frame and whenever the Ledger changes
+-- (Ledger:InvalidateRequestIndex, called on every broadcast and received transaction). Used for
+-- debt, refunds and the Requests tab, which otherwise scanned the whole Ledger per request.
+local reqIndex, reqIndexAt, reqIndexLedger = nil, nil, nil
+
+function Ledger:InvalidateRequestIndex()
+    reqIndex = nil
+end
+
+function Ledger:GetRequestIndex()
+    local now = (GetTime and GetTime()) or 0
+    local ledger = VM.db and VM.db.ledger
+    if reqIndex and reqIndexAt == now and reqIndexLedger == ledger then return reqIndex end
+    local settled, active, cancelled = {}, {}, {}
+    for _, tx in pairs(ledger or {}) do
+        local rid = tx and tx.fulfillmentId
+        if rid then
+            if not tx.deleted and tx.type == "IN" and (tx.source == "PAYMENT" or tx.source == "DEBT_WRITEOFF") then
+                settled[rid] = (settled[rid] or 0) + (tx.unitPriceAtTime or 0) * (tx.count or 1)
+            elseif tx.source == "REQUEST" and tx.type == "OUT" then
+                if not tx.deleted and not tx.voided then
+                    active[rid] = tx
+                    cancelled[rid] = nil
+                elseif not active[rid] then
+                    cancelled[rid] = true
+                end
+            end
         end
     end
-    return total
+    reqIndex = { settled = settled, active = active, cancelled = cancelled }
+    reqIndexAt, reqIndexLedger = now, ledger
+    return reqIndex
+end
+
+function Ledger:GetSettledForRequest(reqID)
+    if not reqID or not VM.db or not VM.db.ledger then return 0 end
+    return self:GetRequestIndex().settled[reqID] or 0
 end
 
 -- Unpaid trade written off: the member is credited (debt cleared, visible as [UNPAID]) and the loss
@@ -607,41 +635,20 @@ function Ledger:RecordRefund(req, amount, officerName)
     return tx
 end
 
--- Request charges by request id in one pass: active[reqID] = tx, cancelled[reqID] = true
+-- Request charges by request id: active[reqID] = tx, cancelled[reqID] = true
 function Ledger:GetChargeIndex()
-    local active, cancelled = {}, {}
-    for _, tx in pairs(VM.db.ledger or {}) do
-        if tx.fulfillmentId and tx.source == "REQUEST" and tx.type == "OUT" then
-            if not tx.deleted and not tx.voided then
-                active[tx.fulfillmentId] = tx
-                cancelled[tx.fulfillmentId] = nil
-            elseif not active[tx.fulfillmentId] then
-                cancelled[tx.fulfillmentId] = true
-            end
-        end
-    end
-    return { active = active, cancelled = cancelled }
+    return self:GetRequestIndex()
 end
 
 -- The request's charge (REQUEST OUT) was cancelled: paired with the returned item or deleted
 function Ledger:IsSaleCancelled(reqID)
     if not reqID or not VM.db or not VM.db.ledger then return false end
-    local found = false
-    for _, tx in pairs(VM.db.ledger) do
-        if tx.fulfillmentId == reqID and tx.source == "REQUEST" and tx.type == "OUT" then
-            if not tx.deleted and not tx.voided then return false end
-            found = true
-        end
-    end
-    return found
+    return self:GetRequestIndex().cancelled[reqID] == true
 end
 
 function Ledger:FindRequestCharge(reqID)
-    for _, tx in pairs(VM.db.ledger or {}) do
-        if tx.fulfillmentId == reqID and tx.source == "REQUEST" and tx.type == "OUT" and not tx.deleted and not tx.voided then
-            return tx
-        end
-    end
+    if not reqID then return nil end
+    return self:GetRequestIndex().active[reqID]
 end
 
 -- The requester's deposit of the same item and count after the delivery (not yet paired)
@@ -1164,17 +1171,23 @@ end
 function Ledger:GetAggregatedByMain(useHistorical, periodFilter, priceMode)
     local groups = {}
     local includeFFA = (VM.db and VM.db.uiPrefs and VM.db.uiPrefs.includeFFA ~= false)
+    -- Main character per player name, looked up once per pass (many entries share a player)
+    local mainOf = {}
 
     for _, tx in pairs(VM.db.ledger) do
         local isGold = (tx.itemID == 0 or tx.itemLink == "GOLD")
         local isFFA = (tx.isFFA == true) or (tx.priceMode == "FREE")
         if not tx.deleted and (includeFFA or not isFFA or isGold) and MatchesPeriod(tx.timestamp, periodFilter) then
-            local pNorm = VM:NormalizeName(tx.player)
-            local key
-            if pNorm == "UNATTRIBUTED" or pNorm == "GUILD" then
-                key = pNorm
-            else
-                key = VM:GetMainFor(pNorm)
+            local rawPlayer = tx.player or ""
+            local pNorm = VM:NormalizeName(rawPlayer)
+            local key = mainOf[rawPlayer]
+            if not key then
+                if pNorm == "UNATTRIBUTED" or pNorm == "GUILD" then
+                    key = pNorm
+                else
+                    key = VM:GetMainFor(pNorm)
+                end
+                mainOf[rawPlayer] = key
             end
 
             local grp = EnsureGroup(groups, key)

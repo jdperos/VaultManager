@@ -19,6 +19,10 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Faster vault sync:** When only a few items changed, only those items are sent to guildmates instead of the whole vault, and an unchanged vault is not sent again at all. Members on older versions still receive the full vault.
 
 ### Fixed
+- **Faster Requests, Ledger and Ranking tabs:** Debt, payments and refunds are looked up from one index instead of scanning the whole Ledger for every request, and auction prices are remembered for a short time.
+- Fixed *Complete* recording a member's payment twice when clicked twice.
+- Fixed a member being able to cancel, or another officer reject, a request while an officer is withdrawing it, which left the withdrawn items without a request.
+- Officers can no longer reject, release or write off another active officer's prepared order. *Write Off* is offered when the officer who withdrew it left the guild **or is no longer an officer**.
 - **Less stuttering when guild members log in or out:** Looking up character names (especially first names only, as in the Guild Bank log) no longer searches the whole guild roster every time. Incoming sync messages and Ledger totals are processed many times faster.
 - Unnamed Guild Bank tabs are shown as *Tab 1* instead of *Tab 1: Tab 1*.
 - Fixed *Fill Trade* for a single order not reaching members with two-word names: the trade message now uses the full name (with first-name fallback) and includes older debt, like *Fill All*.

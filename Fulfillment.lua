@@ -27,6 +27,16 @@ local CLAIM_TTL = 120
 Fulfillment.prepareBusy = false
 
 -- Another officer is currently withdrawing this APPROVED request (claim broadcast before withdrawing)
+-- The officer holding a PREPARED order can no longer deliver it: they left the guild, or their
+-- rank no longer has officer functions (checked only once the roster is loaded).
+function Fulfillment:IsPreparerGone(req)
+    local by = req and req.preparedBy or ""
+    if by == "" then return false end
+    if VM:IsLegacyMember(by) then return true end
+    local roster = VM.db and VM.db.rosterCache
+    return (roster and next(roster) ~= nil and not VM:IsOfficerName(by)) and true or false
+end
+
 function Fulfillment:GetActiveClaim(req)
     if not req or req.status ~= "APPROVED" then return nil end
     local by = req.preparedBy or ""
@@ -731,9 +741,11 @@ function Fulfillment:CompleteManually(reqID, paid)
     local req = VM.db.requests[reqID]
     if not req then return end
     local due = req.isGoldRequest and 0 or self:GetExpectedMemberPayment(req)
+    local wasFulfilled = (req.status == "FULFILLED")
     self:CompleteRequest(reqID, { method = "MANUAL" })
     local live = VM.db.requests[reqID]
-    if live and live.status == "FULFILLED" then
+    -- Only when this click completed it (a second click or a late sync must not record the payment twice)
+    if live and live.status == "FULFILLED" and not wasFulfilled then
         if paid and due > 0 then
             VM.Ledger:RecordPayment(live.requester, due, VM:GetPlayerName(), "MANUAL", nil, live.id)
         elseif due > 0 then
@@ -881,6 +893,11 @@ function Fulfillment:CancelOwnRequest(reqID)
     local req = VM.db.requests[reqID]
     if not req or (req.status ~= "PENDING" and req.status ~= "APPROVED") then return end
     if not VM:IsSameCharacter(req.requester, VM:GetPlayerName()) then return end
+    local claim = self:GetActiveClaim(req)
+    if claim and not VM:IsSameCharacter(claim, VM:GetPlayerName()) then
+        VM:Print(string.format("|cffffaa00%s is withdrawing this request right now. Ask them to Return it if you no longer need it.|r", claim))
+        return
+    end
     local now = time()
     req.status = "REJECTED"
     req.completedMethod = "CANCELLED"
@@ -1568,6 +1585,7 @@ function Fulfillment:ReleasePreparedRequest(reqID)
     if not VM:IsOfficer() then return end
     local req = VM.db.requests[reqID]
     if not req or req.status ~= "PREPARED" then return end
+    if not IsSameActor(req.preparedBy, VM:GetPlayerName()) and not self:IsPreparerGone(req) then return end
 
     local now = time()
     req.status = "APPROVED"
@@ -1592,21 +1610,8 @@ local returnFrame = CreateFrame("Frame")
 returnFrame:Hide()
 local returnAccum = 0
 
-local function CountReqItemsInBags(req)
-    local total = 0
-    for bag = 0, 4 do
-        for slot = 1, GetContainerSlotCount(bag) do
-            local link, count = GetBagSlotInfo(bag, slot)
-            if link and count and count > 0 then
-                local id = tonumber(link:match("item:(%d+)")) or 0
-                if DoesItemMatchRequest(id, link:match("%[(.-)%]") or link, req) then
-                    total = total + count
-                end
-            end
-        end
-    end
-    return total
-end
+-- Same count as the withdraw verification uses
+local CountReqItemsInBags = CountMatchingInBags
 
 local function FinishReturn(ok, msg)
     local s = returnSession
@@ -1757,7 +1762,7 @@ function Fulfillment:WriteOffRequest(reqID)
     if not req or req.status ~= "PREPARED" then return end
 
     local departed = VM:NormalizeName(req.preparedBy or "")
-    if departed == "" then return end
+    if departed == "" or not self:IsPreparerGone(req) then return end
 
     local now = time()
     local me = VM:GetPlayerName()
@@ -1776,7 +1781,7 @@ function Fulfillment:WriteOffRequest(reqID)
     VM.Comms:BroadcastRequest(req)
     if VM.Minimap and VM.Minimap.UpdateBadge then VM.Minimap:UpdateBadge() end
     if VM.UI then VM.UI:RefreshAll() end
-    VM:Print(string.format("Request written off and charged to departed officer |cffffff00%s|r.", departed))
+    VM:Print(string.format("Request written off and charged to |cffffff00%s|r.", departed))
 end
 
 -- Reject / cancel request (Officer)
@@ -1784,6 +1789,13 @@ function Fulfillment:RejectRequest(reqID)
     if not VM:IsOfficer() then return end
     local req = VM.db.requests[reqID]
     if not req or (req.status ~= "PENDING" and req.status ~= "APPROVED" and req.status ~= "PREPARED") then return end
+    -- The items of another officer's withdrawal would be left without a request
+    local me = VM:GetPlayerName()
+    local holder = (req.status == "PREPARED") and req.preparedBy or self:GetActiveClaim(req)
+    if holder and holder ~= "" and not IsSameActor(holder, me) and not self:IsPreparerGone(req) then
+        VM:Print(string.format("|cffffaa00%s has withdrawn (or is withdrawing) this request. Only they can cancel it, after using Return.|r", holder))
+        return
+    end
 
     local now = time()
     req.status = "REJECTED"
