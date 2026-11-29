@@ -12,6 +12,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Where the payment is:** Delivered requests show *Paid … — held by <officer>* until that officer deposits the gold in the Guild Bank, then *Paid … — deposited*. Officers see at the top of *Requests* how much member gold each officer still holds (red after 3 days).
 - **Deposit reminder:** An officer who holds member payments is reminded when opening the Guild Bank and can deposit the amount with one click.
 - **Rename Guild Bank tabs:** Officers can suggest a name for a tab in *Settings* (*Rename*). The Guild Master is asked to approve or reject it when opening the Guild Bank; approved names are used in Vault Manager for everyone and the tab is renamed in the game where the client allows it.
+- **Refund:** When a member puts a delivered item back in the Guild Bank, officers click *Refund* on the request. The sale and the returned item net to 0g, the amount the member paid is booked as refunded (the officer hands the gold back), and any remaining debt is cleared. The request then shows *Returned*.
 
 ### Changed
 - **Clearer Settings:** Every setting is one row with its name and a short explanation on the left and the choice on the right, grouped under Display, Messages, My Requests, Sync & Diagnostics and Local Maintenance. Window scale, delivery preference and tab rules are now dropdowns, and a tab rule shows *not saved* until you click *Save*.

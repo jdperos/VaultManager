@@ -60,6 +60,7 @@ local PROTECTED_TX_SOURCES = {
     GUILD_EXPENSE = true,
     PAYMENT = true,
     DEBT_WRITEOFF = true,
+    REFUND = true,
 }
 
 local function EscapeStr(s)
@@ -1274,7 +1275,7 @@ function Comms:OnMessageReceived(msg, sender)
             guildCategory = (VM.Ledger and VM.Ledger.NormalizeGuildCategory) and VM.Ledger:NormalizeGuildCategory(rawCat) or rawCat
         end
 
-        if (source == "GOLD_REQUEST" or source == "WRITE_OFF" or source == "GUILD_EXPENSE" or source == "PAYMENT" or source == "DEBT_WRITEOFF") and not fromOfficer then return end
+        if (source == "GOLD_REQUEST" or source == "WRITE_OFF" or source == "GUILD_EXPENSE" or source == "PAYMENT" or source == "DEBT_WRITEOFF" or source == "REFUND") and not fromOfficer then return end
         -- Only officers may delete or void ledger entries
         if (deleted or voided) and not fromOfficer then return end
         if not fromOfficer and not isGold and (source ~= "BANK_LOG" and source ~= "BANK_MONEY_LOG" and source ~= "TAB_PURCHASE" and source ~= "FFA_SCAN" and source ~= "GOLD_IN" and source ~= "GOLD_OUT" and source ~= "MANUAL_GOLD" and itemLink ~= "GOLD") then

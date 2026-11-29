@@ -88,6 +88,19 @@ if StaticPopupDialogs then
     local function PopupEditBox(dialog)
         return dialog.editBox or dialog.EditBox or (dialog.GetName and _G[(dialog:GetName() or "") .. "EditBox"])
     end
+    StaticPopupDialogs["VAULTMANAGER_REFUND"] = {
+        text = "Refund?\n\n%s\n%s\n\nThe returned item and the sale will net to 0g in the Ledger.",
+        button1 = "Refund",
+        button2 = "Cancel",
+        OnAccept = function(dialog, data)
+            local d = data or dialog.data
+            if d and d.reqID then VM.Fulfillment:RefundRequest(d.reqID) end
+        end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+        preferredIndex = 3,
+    }
     StaticPopupDialogs["VAULTMANAGER_RENAME_TAB"] = {
         text = "New name for Guild Bank Tab %s (max 16 characters).\nThe Guild Master is asked to approve it at the Guild Bank. Leave empty to remove a suggestion.",
         button1 = "Suggest",
@@ -949,6 +962,7 @@ function UI:CreateRequestsHelpModal()
         "• |cff44dd77PREPARED|r — Withdrawn by an officer and awaiting Mail or Trade delivery.\n" ..
         "• |cffff5555UNPAID|r — Delivered by trade but not (fully) paid.\n" ..
         "• |cff999999HISTORY|r — Fulfilled, rejected, cancelled, or written off (pruned after 30 days).\n" ..
+        "• |cffffd700Refund|r — The member put a delivered item back in the Guild Bank: the sale is cancelled (nets to 0g) and the paid amount is booked as refunded. Hand the gold back yourself.\n" ..
         "• |cffffaa00Paid — held by <officer>|r — The member paid; the officer who received the gold has not deposited it yet. Officers see the total per officer at the top (red after 3 days) and are offered a deposit when they open the Guild Bank.\n" ..
         "|cff26a6f2Everyone|r — request items in Vault & Requests or gold with + Request Gold; cancel your own pending/approved requests; one request holds at most 6 stacks. You get a message when your request is approved, ready or sent.\n\n" ..
         "|cffffaa00Officers|r — workflow (only the next step is active; finished steps turn green)\n" ..
@@ -3021,6 +3035,18 @@ local function CreateRequestRow(content)
             VM.Fulfillment:ApproveAndWithdraw(req.id)
         elseif actionKey == "COD_RETURNED" then
             VM.Fulfillment:MarkCodReturned(req.id)
+        elseif actionKey == "REFUND" then
+            local info = VM.Fulfillment:GetRefundInfo(req)
+            if info and not info.deposit then
+                VM.Fulfillment:RefundRequest(req.id)   -- explains what is missing
+            elseif info and StaticPopup_Show then
+                local desc = string.format("%s returned %dx %s to the Guild Bank.", VM:NormalizeName(req.requester or "?"), req.count or 1, req.itemName or "Item")
+                local payTxt = (info.paid > 0)
+                    and string.format("Give %s back to them yourself (trade or mail).", VM:FormatMoneyPlain(info.paid))
+                    or "Nothing was paid, so only the sale is cancelled."
+                local dlg = StaticPopup_Show("VAULTMANAGER_REFUND", desc, payTxt)
+                if dlg then dlg.data = { reqID = req.id } end
+            end
         elseif actionKey == "COMPLETE" then
             local due = req.isGoldRequest and 0 or VM.Fulfillment:GetExpectedMemberPayment(req)
             if due > 0 and StaticPopup_Show then
@@ -3172,6 +3198,7 @@ function UI:RefreshRequests()
     if VM.Ledger and VM.Ledger.GetPaymentCustody then
         custody, custodyByReq = VM.Ledger:GetPaymentCustody()
     end
+    local chargeIdx = (VM.Ledger and VM.Ledger.GetChargeIndex) and VM.Ledger:GetChargeIndex() or { active = {}, cancelled = {} }
     do
         local list = {}
         for _, h in pairs(custody) do list[#list + 1] = h end
@@ -3362,7 +3389,14 @@ function UI:RefreshRequests()
                         end
                     end
                     local pay = custodyByReq[req.id]
-                    if pay and pay.paid > 0 then
+                    local saleCancelled = (req.status == "FULFILLED" and not req.isGoldRequest and chargeIdx.cancelled[req.id] == true)
+                    if saleCancelled then
+                        if pay and (pay.refunded or 0) > 0 then
+                            metaStr = metaStr .. string.format("  |cff26a6f2Returned — %s refunded|r", VM:FormatMoney(pay.refunded))
+                        else
+                            metaStr = metaStr .. "  |cff26a6f2Returned — sale cancelled|r"
+                        end
+                    elseif pay and pay.paid > 0 then
                         if pay.held > 0 then
                             metaStr = metaStr .. string.format("  |cffffaa00Paid %s — held by %s, not deposited|r",
                                 VM:FormatMoney(pay.paid), VM:ColorizeName(pay.holder))
@@ -3442,6 +3476,11 @@ function UI:RefreshRequests()
                             AddBtn("Paid", "DEBT_PAID", "active", THEME.green, "The member paid the outstanding amount to you (recorded as their payment).")
                             AddBtn("Write Off", "DEBT_WRITEOFF", "active", THEME.red, "Write off the unpaid amount: charged to GUILD (Member), shown as unpaid on the member in the Ledger.")
                         end
+                    end
+                    -- Refund: the member brought the item back (offered on delivered item requests)
+                    if req.status == "FULFILLED" and isOff and not req.isGoldRequest and VM.Fulfillment:GetRefundInfo(req, custodyByReq, chargeIdx) then
+                        AddBtn("Refund", "REFUND", "active", THEME.gold,
+                            "The member put the item back in the Guild Bank: give them their gold back and cancel the sale. The returned item and the sale then net to 0g.", 62)
                     end
 
                     local x = 728
@@ -3971,6 +4010,8 @@ function UI:RefreshLedger()
                         noteTag = " |cff26a6f2[TRANSFER]|r" .. noteTag
                     elseif tx.source == "PAYMENT" then
                         noteTag = " |cff44dd77[PAYMENT]|r" .. noteTag
+                    elseif tx.source == "REFUND" then
+                        noteTag = " |cff26a6f2[REFUND]|r" .. noteTag
                     elseif tx.source == "DEBT_WRITEOFF" then
                         noteTag = (tx.type == "IN") and (" |cffff5555[UNPAID — WRITTEN OFF]|r" .. noteTag)
                             or (" |cffff5555[UNPAID DEBT WRITTEN OFF]|r" .. noteTag)

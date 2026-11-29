@@ -504,6 +504,9 @@ function Ledger:GetHeldCash(officerName)
             elseif tx.source == "TRANSFER" and VM:IsSameCharacter(tx.rawSender or tx.player, officerName) then
                 local full = (tx.unitPriceAtTime or 0) * (tx.count or 1)
                 held = held - (tonumber(tx.chargedTotalPrice) or full)
+            elseif tx.source == "REFUND" and tx.officer and VM:IsSameCharacter(tx.officer, officerName) then
+                -- Gold given back to a member leaves the officer's hands too
+                held = held - (tx.unitPriceAtTime or 0) * (tx.count or 1)
             end
         end
     end
@@ -516,7 +519,7 @@ end
 function Ledger:GetPaymentCustody()
     local holders, byRequest = {}, {}
     if not VM.db or not VM.db.ledger then return holders, byRequest end
-    local payments, transferred = {}, {}
+    local payments, transferred, refunds = {}, {}, {}
     for _, tx in pairs(VM.db.ledger) do
         if tx and not tx.deleted and not tx.voided then
             if tx.source == "PAYMENT" and tx.officer and tx.officer ~= "" then
@@ -525,6 +528,14 @@ function Ledger:GetPaymentCustody()
                 local who = VM:CanonicalActor(tx.rawSender or tx.player)
                 local full = (tx.unitPriceAtTime or 0) * (tx.count or 1)
                 transferred[who] = (transferred[who] or 0) + (tonumber(tx.chargedTotalPrice) or full)
+            elseif tx.source == "REFUND" and tx.officer and tx.officer ~= "" then
+                -- A refund is paid out of what the refunding officer holds
+                local who = VM:CanonicalActor(tx.officer)
+                local amount = (tx.unitPriceAtTime or 0) * (tx.count or 1)
+                transferred[who] = (transferred[who] or 0) + amount
+                if tx.fulfillmentId then
+                    refunds[tx.fulfillmentId] = (refunds[tx.fulfillmentId] or 0) + amount
+                end
             end
         end
     end
@@ -551,7 +562,105 @@ function Ledger:GetPaymentCustody()
             if open > 0 then r.holder = who end
         end
     end
+    for reqID, amount in pairs(refunds) do
+        local r = byRequest[reqID]
+        if not r then r = { paid = 0, held = 0 }; byRequest[reqID] = r end
+        r.refunded = amount
+        -- Refunded money is no longer waiting to be deposited
+        r.held = math.max(0, r.held - amount)
+    end
     return holders, byRequest
+end
+
+-- Refund: the member gave the item back and got their gold back. Booked as gold OUT on the member
+-- (cancels their payment); the refunding officer paid it out of the payments they hold.
+function Ledger:RecordRefund(req, amount, officerName)
+    amount = math.floor(tonumber(amount) or 0)
+    if not req or amount <= 0 then return nil end
+    local now = time()
+    local member = VM:NormalizeName(req.requester)
+    local tx = {
+        id = GenerateTxID("REFUND"),
+        type = "OUT",
+        player = member,
+        rawSender = member,
+        attributedTo = member,
+        itemID = 0,
+        itemLink = "GOLD",
+        itemName = "Gold Withdrawal",
+        count = 1,
+        unitPriceAtTime = amount,
+        chargedUnitPrice = amount,
+        chargedTotalPrice = amount,
+        note = string.format("Refund for %dx %s", tonumber(req.count) or 1, req.itemName or "item"),
+        timestamp = now,
+        updatedAt = now,
+        officer = VM:NormalizeName(officerName or VM:GetPlayerName()),
+        source = "REFUND",
+        fulfillmentId = req.id,
+        isFFA = false,
+        isManual = false,
+        deleted = false
+    }
+    VM.db.ledger[tx.id] = tx
+    VM.Comms:BroadcastTransaction(tx)
+    return tx
+end
+
+-- Request charges by request id in one pass: active[reqID] = tx, cancelled[reqID] = true
+function Ledger:GetChargeIndex()
+    local active, cancelled = {}, {}
+    for _, tx in pairs(VM.db.ledger or {}) do
+        if tx.fulfillmentId and tx.source == "REQUEST" and tx.type == "OUT" then
+            if not tx.deleted and not tx.voided then
+                active[tx.fulfillmentId] = tx
+                cancelled[tx.fulfillmentId] = nil
+            elseif not active[tx.fulfillmentId] then
+                cancelled[tx.fulfillmentId] = true
+            end
+        end
+    end
+    return { active = active, cancelled = cancelled }
+end
+
+-- The request's charge (REQUEST OUT) was cancelled: paired with the returned item or deleted
+function Ledger:IsSaleCancelled(reqID)
+    if not reqID or not VM.db or not VM.db.ledger then return false end
+    local found = false
+    for _, tx in pairs(VM.db.ledger) do
+        if tx.fulfillmentId == reqID and tx.source == "REQUEST" and tx.type == "OUT" then
+            if not tx.deleted and not tx.voided then return false end
+            found = true
+        end
+    end
+    return found
+end
+
+function Ledger:FindRequestCharge(reqID)
+    for _, tx in pairs(VM.db.ledger or {}) do
+        if tx.fulfillmentId == reqID and tx.source == "REQUEST" and tx.type == "OUT" and not tx.deleted and not tx.voided then
+            return tx
+        end
+    end
+end
+
+-- The requester's deposit of the same item and count after the delivery (not yet paired)
+function Ledger:FindReturnDeposit(req)
+    if not req then return nil end
+    local main = VM:GetMainFor(VM:NormalizeName(req.requester))
+    local itemKey = VM:NormalizeItemKey(req.itemID, req.itemLink, req.itemName)
+    local count = tonumber(req.count) or 1
+    local since = (tonumber(req.completedAt) or 0) - 3600
+    local best
+    for _, tx in pairs(VM.db.ledger or {}) do
+        if tx.type == "IN" and tx.source == "BANK_LOG" and not tx.deleted and not tx.voided and not tx.dupOf
+            and (tonumber(tx.count) or 1) == count and (tx.timestamp or 0) >= since
+            and VM:GetMainFor(VM:NormalizeName(tx.player)) == main
+            and VM:NormalizeItemKey(tx.itemID, tx.itemLink, tx.itemName) == itemKey then
+            if not best or (tx.timestamp or 0) < (best.timestamp or 0) then best = tx end
+        end
+    end
+    return best
 end
 
 -- Officer deposit of collected member payments: full log amount kept for deduplication,
@@ -1414,6 +1523,7 @@ function Ledger:CleanupDuplicates()
         MANUAL_ASSIGN_PAYMENT = true,
         PAYMENT = true,
         DEBT_WRITEOFF = true,
+        REFUND = true,
         REQUEST = true,
         GOLD_REQUEST = true,
         RETURN = true,

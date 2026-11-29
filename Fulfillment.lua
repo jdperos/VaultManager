@@ -788,8 +788,53 @@ function Fulfillment:GetOwedAmount(req, ignoreStatus)
     end
     local expected = self:GetExpectedMemberPayment(req)
     if expected <= 0 then return 0 end
+    -- Item returned and the sale cancelled (Refund): nothing is owed any more
+    if VM.Ledger and VM.Ledger.IsSaleCancelled and VM.Ledger:IsSaleCancelled(req.id) then return 0 end
     local settled = (VM.Ledger and VM.Ledger.GetSettledForRequest) and VM.Ledger:GetSettledForRequest(req.id) or 0
     return math.max(0, expected - settled)
+end
+
+-- Refund: the member put the item back in the Guild Bank and gets their gold back.
+-- Pairs the request's charge with the returned item (both net to 0g), books the paid amount as
+-- refunded to the member and clears any remaining debt. The officer hands the gold over themselves.
+-- byReq / chargeIdx: optional precomputed GetPaymentCustody() / GetChargeIndex() (Requests tab)
+function Fulfillment:GetRefundInfo(req, byReq, chargeIdx)
+    if not req or req.isGoldRequest or req.status ~= "FULFILLED" or not VM.Ledger then return nil end
+    local charge
+    if chargeIdx then
+        charge = chargeIdx.active[req.id]
+    else
+        charge = VM.Ledger:FindRequestCharge(req.id)
+    end
+    if not charge then return nil end
+    if not byReq then
+        local _
+        _, byReq = VM.Ledger:GetPaymentCustody()
+    end
+    local pay = byReq[req.id]
+    local paid = pay and math.max(0, (pay.paid or 0) - (pay.refunded or 0)) or 0
+    return { charge = charge, paid = paid, deposit = VM.Ledger:FindReturnDeposit(req) }
+end
+
+function Fulfillment:RefundRequest(reqID)
+    if not VM:IsOfficer() then return end
+    local req = VM.db.requests[reqID]
+    local info = self:GetRefundInfo(req)
+    if not info then return end
+    if not info.deposit then
+        VM:Print(string.format("|cffffaa00Put %dx %s back in the Guild Bank first (it must show up in the bank log), then click Refund.|r",
+            tonumber(req.count) or 1, req.itemLink or req.itemName or "the item"))
+        return
+    end
+    VM.Ledger:PairTransactions(info.charge.id, info.deposit.id)
+    if info.paid > 0 then
+        VM.Ledger:RecordRefund(req, info.paid, VM:GetPlayerName())
+        VM:Print(string.format("Refund recorded: give |cffffff00%s|r back to |cffffff00%s|r in a trade or by mail. The returned item and the sale now net to 0g.",
+            VM:FormatMoney(info.paid), VM:NormalizeName(req.requester)))
+    else
+        VM:Print(string.format("Return recorded for |cffffff00%s|r: the sale is cancelled and nothing is owed.", VM:NormalizeName(req.requester)))
+    end
+    if VM.UI then VM.UI:RefreshAll() end
 end
 
 -- Officer: the member paid the outstanding amount later (gold is now held by this officer)

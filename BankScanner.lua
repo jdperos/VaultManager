@@ -55,6 +55,7 @@ local PAYMENT_SOURCES = {
     PAYMENT = true,
     MANUAL_ASSIGN_PAYMENT = true,
     DEBT_WRITEOFF = true,
+    REFUND = true,
 }
 
 function Scanner:IsBankOpen()
