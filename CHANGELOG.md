@@ -7,6 +7,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 ## [1.5.3] - Unreleased
 
 ### Fixed
+- Officers can now re-send a missed guild reset even when the reset was made by an older version that did not record who approved it. Members who missed the reset now catch up when an officer is online, not only the Guild Master.
 - Members who missed a guild-wide reset now get it the next time they report their version to the Guild Master or an officer (for example when *Members & Versions* is opened), not only when they log in while one is online.
 
 ## [1.5.2] - 2026-11-29

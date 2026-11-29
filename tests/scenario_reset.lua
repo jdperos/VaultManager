@@ -87,3 +87,20 @@ M.advance(5)
 local gmRelay
 for _, m in ipairs(M.sent) do if m:find("^EPOCH|") then gmRelay = m end end
 check("GM re-announces with themselves as approver", gmRelay ~= nil and gmRelay:find("^EPOCH|%d+|Boss") ~= nil)
+
+-- An officer (not GM) with no stored approver (reset made by an older build on a shared account)
+-- re-announces with the roster's Guild Master as approver, and a member client accepts it
+M.playerRank = 1; M.playerName = "Thallock"
+VMr.db.epochApprovedBy = nil
+M.sent = {}
+M.advance(70)
+recv(string.format("VER|8|%d|1.5.2||0|0|0", 1), "Mango")
+M.advance(5)
+local offRelay
+for _, m in ipairs(M.sent) do if m:find("^EPOCH|") then offRelay = m end end
+check("officer re-announces with the roster Guild Master as approver", offRelay ~= nil and offRelay:find("^EPOCH|%d+|Boss Master|") ~= nil)
+local relayEpoch = VMr.db.dbEpoch
+M.playerRank = 3; M.playerName = "Mango"
+VMr.db.dbEpoch = 1
+recv(offRelay:gsub("|Test Guild$", ""), "Thallock")
+check("member adopts the officer's re-announced reset", VMr.db.dbEpoch == relayEpoch)

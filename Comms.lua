@@ -420,8 +420,18 @@ end
 function Comms:GetEpochApprover()
     local by = VM.db and VM.db.epochApprovedBy
     if by and by ~= "" then return by end
-    if (VM.db and (VM.db.dbEpoch or 1) > 1) and VM:IsGuildMaster() then
-        return VM:CanonicalActor(VM:GetPlayerName())
+    if not (VM.db and (VM.db.dbEpoch or 1) > 1) then return nil end
+    -- Resets made before the approver was stored (all characters of an account share this data):
+    -- the current Guild Master vouches for the epoch. Receivers still verify the name is rank 0.
+    local gm
+    if VM:IsGuildMaster() then
+        gm = VM:CanonicalActor(VM:GetPlayerName())
+    elseif VM:IsAdmin() then
+        gm = VM:GetGuildMasterName()
+    end
+    if gm and gm ~= "" then
+        VM.db.epochApprovedBy = gm
+        return gm
     end
     return nil
 end

@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.3-dev.2 (2026-11-29)"
+VM.BUILD = "1.5.3-dev.3 (2026-11-29)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -714,6 +714,20 @@ end
 
 function VM:IsGuildMasterName(name)
     return self:GetRankIndexForName(name) == 0
+end
+
+-- Roster name of the Guild Master (rank 0), or nil when the roster has not loaded
+function VM:GetGuildMasterName()
+    local cache = self.db and self.db.rosterCache
+    if not cache then return nil end
+    local found
+    for name, rank in pairs(cache) do
+        if rank == 0 and type(name) == "string" then
+            if found and found ~= name then return nil end
+            found = name
+        end
+    end
+    return found
 end
 
 --------------------------------------------------------------------------------
