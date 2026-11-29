@@ -833,7 +833,8 @@ local TAB_HELP = {
         title = "Roster & Mains — Help",
         body =
             "|cff26a6f2Everyone|r\n" ..
-            "• Shows guild members grouped by rank, with their alts under the main character.\n" ..
+            "• Shows guild members grouped by rank, with their alts under the main character, and each character's level.\n" ..
+            "• Sort by name or level, and type a level in the filter box (e.g. 20) to find characters of that level.\n" ..
             "• Linking alts to a main makes the Ledger and Ranking count all characters of one player together.\n\n" ..
             "|cffffaa00Officers|r\n" ..
             "• |cff26a6f2Set as Alt|r / |cffff5555Unlink|r manage alt links for the whole guild.\n" ..
@@ -4548,11 +4549,11 @@ function UI:BuildRosterPanel(panel)
     topBar:SetPoint("TOPLEFT", 10, -8)
     topBar:SetPoint("TOPRIGHT", -10, -8)
 
-    local searchBox = CreateModernEditBox(topBar, 180, 24, false)
+    local searchBox = CreateModernEditBox(topBar, 140, 24, false)
     searchBox:SetPoint("LEFT", 0, 0)
     searchBox.placeholder = searchBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     searchBox.placeholder:SetPoint("LEFT", 8, 0)
-    searchBox.placeholder:SetText("Filter character...")
+    searchBox.placeholder:SetText("Name or level...")
 
     local debouncedRosterSearch = CreateDebouncer(0.15, function()
         if mainFrame and mainFrame:IsShown() and STATE.currentTab == 5 then
@@ -4579,6 +4580,27 @@ function UI:BuildRosterPanel(panel)
         UI:RefreshRoster()
     end)
     panel.unlinkedCb = unlinkedCb
+
+    -- Sort mains (within each rank) and alts (under each main) by name or level
+    local ROSTER_SORT_OPTIONS = {
+        { key = "NAME", label = "Sort: Name" },
+        { key = "LEVEL_DESC", label = "Sort: Level (high-low)" },
+        { key = "LEVEL_ASC", label = "Sort: Level (low-high)" },
+    }
+    local sortDd = CreateModernDropdown(topBar, 150, 24, "Sort: Name")
+    sortDd:SetPoint("LEFT", searchBox, "RIGHT", 8, 0)
+    sortDd:SetScript("OnClick", function(selfBtn)
+        local prefs = GetUIPrefs()
+        UI:OpenChoiceMenu(selfBtn, ROSTER_SORT_OPTIONS, prefs.rosterSort or "NAME", function(key)
+            GetUIPrefs().rosterSort = key
+            UI:RefreshRoster()
+        end)
+    end)
+    sortDd.options = ROSTER_SORT_OPTIONS
+    AttachHelp(sortDd, "Sort the characters within each rank and the alts under each main. Tip: type a level in the filter box (e.g. 20) to find characters of that level.")
+    panel.sortDd = sortDd
+    unlinkedCb:ClearAllPoints()
+    unlinkedCb:SetPoint("LEFT", sortDd, "RIGHT", 10, 0)
 
     local autoSuggestBtn = CreateModernButton(topBar, 128, 24, "Auto-Suggest Alts", THEME.accent)
     autoSuggestBtn:SetPoint("LEFT", unlinkedCb.label, "RIGHT", 14, 0)
@@ -4647,8 +4669,13 @@ local function CreateRosterRow(content)
 
     row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     row.label:SetPoint("LEFT", 38, 0)
-    row.label:SetWidth(420)
+    row.label:SetWidth(380)
     row.label:SetJustifyH("LEFT")
+
+    row.levelText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.levelText:SetPoint("LEFT", 430, 0)
+    row.levelText:SetWidth(60)
+    row.levelText:SetJustifyH("RIGHT")
 
     row.btn1 = CreateModernButton(row, 85, 20, "Set as Alt", THEME.accent)
     row.btn1:SetPoint("RIGHT", -95, 0)
@@ -4730,6 +4757,39 @@ function UI:RefreshRoster()
     local unlinkedOnly = isOff and STATE.rosterUnlinkedOnly
     local hierarchy = VM:GetRosterHierarchy(true)
 
+    local sortMode = GetUIPrefs().rosterSort or "NAME"
+    if panel.sortDd then
+        for _, o in ipairs(panel.sortDd.options or {}) do
+            if o.key == sortMode then panel.sortDd:SetText(o.label) end
+        end
+    end
+    -- A number in the filter box finds characters of that level
+    local filterLevel = tonumber(filter)
+    local levelCache = {}
+    local function LevelOf(name)
+        local v = levelCache[name]
+        if v == nil then
+            v = VM:GetMemberLevel(name) or false
+            levelCache[name] = v
+        end
+        return v or nil
+    end
+    local function Matches(name)
+        if filter == "" then return true end
+        if filterLevel then return LevelOf(name) == filterLevel end
+        return name:lower():find(filter, 1, true) ~= nil
+    end
+    local function SortNames(a, b)
+        if sortMode ~= "NAME" then
+            local la, lb = LevelOf(a) or 0, LevelOf(b) or 0
+            if la ~= lb then
+                if sortMode == "LEVEL_ASC" then return la < lb end
+                return la > lb
+            end
+        end
+        return a:lower() < b:lower()
+    end
+
     local rankBuckets = {}
     local rankOrder = {}
     local legacyEntries = {}
@@ -4739,10 +4799,10 @@ function UI:RefreshRoster()
         local alts = entry.alts or {}
         local passesUnlinked = (not unlinkedOnly) or (#alts == 0)
 
-        local matchesFilter = (filter == "" or entry.name:lower():find(filter, 1, true))
+        local matchesFilter = Matches(entry.name)
         if not matchesFilter then
             for _, alt in ipairs(alts) do
-                if alt:lower():find(filter, 1, true) then
+                if Matches(alt) then
                     matchesFilter = true
                     break
                 end
@@ -4774,6 +4834,10 @@ function UI:RefreshRoster()
 
     table.sort(rankOrder)
     panel.visibleRankKeys = rankOrder
+    for _, bucket in pairs(rankBuckets) do
+        table.sort(bucket.mains, function(a, b) return SortNames(a.name, b.name) end)
+    end
+    table.sort(legacyEntries, function(a, b) return SortNames(a.name, b.name) end)
 
     if panel.toggleAllBtn then
         local anyCollapsed = false
@@ -4864,6 +4928,9 @@ function UI:RefreshRoster()
                 hasAlts and string.format(" |cff888888(%d alts)|r", #alts) or ""))
         end
 
+        local mainLvl = LevelOf(mainName)
+        row.levelText:SetText(mainLvl and ("|cffccccccLvl " .. mainLvl .. "|r") or "")
+
         if isOff then
             row.btn1:Show()
             row.btn1:SetText("Set as Alt")
@@ -4875,8 +4942,11 @@ function UI:RefreshRoster()
         y = y + 27
 
         if hasAlts and isExpanded then
-            for _, altName in ipairs(alts) do
-                if filter == "" or altName:lower():find(filter, 1, true) or mainName:lower():find(filter, 1, true) then
+            local sortedAlts = {}
+            for i, a in ipairs(alts) do sortedAlts[i] = a end
+            table.sort(sortedAlts, SortNames)
+            for _, altName in ipairs(sortedAlts) do
+                if filter == "" or Matches(altName) or (not filterLevel and Matches(mainName)) then
                     local subBg = THEME.rowOdd
                     local subRow = AcquireRow()
                     subRow.baseBg = subBg
@@ -4892,6 +4962,8 @@ function UI:RefreshRoster()
                     subRow.expandBtn:Hide()
                     subRow.label:SetPoint("LEFT", 44, 0)
                     subRow.label:SetText(string.format("|cff888888└─ |r%s", VM:ColorizeName(altName)))
+                    local altLvl = LevelOf(altName)
+                    subRow.levelText:SetText(altLvl and ("|cffccccccLvl " .. altLvl .. "|r") or "")
 
                     if isOff then
                         subRow.btn1:Show()

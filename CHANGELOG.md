@@ -13,6 +13,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Deposit reminder:** An officer who holds member payments is reminded when opening the Guild Bank and can deposit the amount with one click.
 - **Rename Guild Bank tabs:** Officers can suggest a name for a tab in *Settings* (*Rename*). The Guild Master is asked to approve or reject it when opening the Guild Bank; approved names are used in Vault Manager for everyone and the tab is renamed in the game where the client allows it.
 - **Refund:** When a member puts a delivered item back in the Guild Bank, officers click *Refund* on the request. The sale and the returned item net to 0g, the amount the member paid is booked as refunded (the officer hands the gold back), and any remaining debt is cleared. The request then shows *Returned*.
+- **Levels in Roster & Mains:** Every main and alt shows its level. Sort by name or level, and type a level in the filter box (for example *20*) to find characters of that level without opening the guild window.
 
 ### Changed
 - **Officers pay for their own requests too:** When an officer withdraws their own request (or anyone withdraws an approved request of their own by hand), the price is tracked as debt like any member's. Vault Manager offers *Pay now*, which deposits the amount in the Guild Bank; otherwise the request shows under *Unpaid*.

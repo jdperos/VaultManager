@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.1-dev.15 (2026-11-29)"
+VM.BUILD = "1.5.1-dev.16 (2026-11-29)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -791,13 +791,15 @@ function VM:UpdateRosterCache()
     local total = GetNumGuildMembers()
     if total and total > 0 then
         local fresh = {}
+        local levels = {}
         self.db.memberClasses = self.db.memberClasses or {}
         self.db.rankNames = self.db.rankNames or {}
         for i = 1, total do
-            local name, rankName, rankIndex, _, class, _, _, _, _, _, classFileName = GetGuildRosterInfo(i)
+            local name, rankName, rankIndex, level, class, _, _, _, _, _, classFileName = GetGuildRosterInfo(i)
             if name then
                 local norm = self:NormalizeName(name)
                 fresh[norm] = rankIndex
+                if tonumber(level) then levels[norm] = tonumber(level) end
                 if rankIndex ~= nil and rankName and rankName ~= "" then
                     self.db.rankNames[rankIndex] = rankName
                 end
@@ -808,6 +810,7 @@ function VM:UpdateRosterCache()
             end
         end
         self.db.rosterCache = fresh
+        self.db.memberLevels = levels
     end
     self:InvalidateNameIndex()
     local pName = self:GetPlayerName()
@@ -818,6 +821,14 @@ function VM:UpdateRosterCache()
             self.db.memberClasses[pName] = self:NormalizeClassToken(pClass)
         end
     end
+end
+
+-- Character level from the guild roster (nil for former members)
+function VM:GetMemberLevel(charName)
+    local levels = self.db and self.db.memberLevels
+    if not levels then return nil end
+    local key = self:ResolveNameKey(levels, charName)
+    return key and levels[key] or nil
 end
 
 function VM:GetMemberRankIndex(charName)
