@@ -5036,8 +5036,29 @@ local function OptionLabel(options, key)
 end
 
 -- Section title with a thin line under it
-local function MakeHeader(parent, title, desc)
-    local t = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+-- Two collapsible sections (Member / Officer). Member starts open, Officer closed; remembered per player.
+local SECTION_DEFAULT_OPEN = { member = true, officer = false }
+local function IsSectionOpen(key)
+    local open = GetUIPrefs().settingsOpen
+    if open and open[key] ~= nil then return open[key] == true end
+    return SECTION_DEFAULT_OPEN[key] == true
+end
+
+-- Section title with a thin line under it; with a key the title is a button that collapses the section
+local function MakeHeader(parent, title, desc, key)
+    local holder = parent
+    if key then
+        holder = CreateFrame("Button", nil, parent)
+        holder:SetSize(SET_ROW_W, 22)
+        holder:SetPoint("TOPLEFT", 0, 0)
+        holder:SetScript("OnClick", function()
+            local prefs = GetUIPrefs()
+            prefs.settingsOpen = prefs.settingsOpen or {}
+            prefs.settingsOpen[key] = not IsSectionOpen(key)
+            UI:RefreshSettings()
+        end)
+    end
+    local t = holder:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     t:SetPoint("TOPLEFT", 0, 0)
     t:SetText(title)
     local d = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -5050,38 +5071,36 @@ local function MakeHeader(parent, title, desc)
     line:SetPoint("TOPLEFT", t, "BOTTOMLEFT", 0, -18)
     line:SetWidth(SET_ROW_W)
     line:SetColorTexture(THEME.border[1], THEME.border[2], THEME.border[3], 0.8)
+    if key then
+        parent.sectionKey, parent.sectionTitle, parent.sectionTitleText = key, t, title
+        if holder.SetScript then
+            holder:SetScript("OnEnter", function() t:SetTextColor(1, 1, 1) end)
+            holder:SetScript("OnLeave", function() t:SetTextColor(1, 0.82, 0) end)
+        end
+    end
     return t, d
 end
 
--- Collapsible group title. Groups start collapsed; the open/closed state is remembered per player.
-local function IsGroupOpen(key)
-    local open = GetUIPrefs().settingsOpen
-    return open and open[key] == true
+local function UpdateSectionTitle(sec)
+    if sec and sec.sectionTitle then
+        sec.sectionTitle:SetText(string.format("%s %s", IsSectionOpen(sec.sectionKey) and "[-]" or "[+]", sec.sectionTitleText))
+    end
 end
 
+-- Plain sub-heading inside a section
 local function MakeGroupTitle(parent, text, key, hint)
-    local f = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    local f = CreateFrame("Frame", nil, parent)
     f:SetSize(SET_ROW_W, 24)
-    ApplyModernBackdrop(f, THEME.headerBg, { 0, 0, 0, 0 })
     f.text = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    f.text:SetPoint("LEFT", 6, 0)
-    f.groupLabel = text
+    f.text:SetPoint("BOTTOMLEFT", 2, 4)
+    f.text:SetText(text)
     f.hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     f.hint:SetPoint("LEFT", f.text, "RIGHT", 10, 0)
     f.hint:SetPoint("RIGHT", -8, 0)
     f.hint:SetJustifyH("LEFT")
     f.hint:SetWordWrap(false)
     f.hint:SetText(hint or "")
-    f.groupKey = key
     f.isGroupTitle = true
-    f:SetScript("OnClick", function(selfBtn)
-        local prefs = GetUIPrefs()
-        prefs.settingsOpen = prefs.settingsOpen or {}
-        prefs.settingsOpen[selfBtn.groupKey] = not prefs.settingsOpen[selfBtn.groupKey] or nil
-        UI:RefreshSettings()
-    end)
-    f:SetScript("OnEnter", function(selfBtn) selfBtn:SetBackdropColor(THEME.rowHover[1], THEME.rowHover[2], THEME.rowHover[3], 1) end)
-    f:SetScript("OnLeave", function(selfBtn) selfBtn:SetBackdropColor(THEME.headerBg[1], THEME.headerBg[2], THEME.headerBg[3], THEME.headerBg[4] or 1) end)
     return f
 end
 
@@ -5144,35 +5163,22 @@ local function AddRowDropdown(row, width, options, getValue, onSelect, help)
     return dd
 end
 
-local function groupOpenMark(title)
-    return IsGroupOpen(title.groupKey) and "|cff26a6f2[-]|r" or "|cff26a6f2[+]|r"
-end
-
--- Stack rows and group titles from top to bottom with alternating backgrounds; returns the new y
-local function StackRows(items, startY)
+-- Stack rows and sub-headings from top to bottom with alternating backgrounds; returns the new y.
+-- A closed section hides everything below its header.
+local function StackRows(items, startY, open)
     local y = startY
     local stripe = 0
-    local groupOpen = true
-    local currentTitle, groupCount = nil, 0
-    local function CloseTitle()
-        if currentTitle then
-            currentTitle.text:SetText(string.format("%s %s |cff888888(%d)|r", groupOpenMark(currentTitle), currentTitle.groupLabel, groupCount))
-        end
-    end
     for _, it in ipairs(items) do
         if it.isGroupTitle == true then
-            CloseTitle()
-            currentTitle, groupCount = it, 0
-            groupOpen = IsGroupOpen(it.groupKey)
-            stripe = 0
-            it:Show()
-            it:ClearAllPoints()
-            it:SetPoint("TOPLEFT", 0, -y)
-            y = y + it:GetHeight() + 2
+            it:SetShown(open)
+            if open then
+                stripe = 0
+                it:ClearAllPoints()
+                it:SetPoint("TOPLEFT", 0, -y)
+                y = y + it:GetHeight() + 2
+            end
         else
-            local show = (it.wanted ~= false)
-            if show then groupCount = groupCount + 1 end
-            show = show and groupOpen
+            local show = open and (it.wanted ~= false)
             it:SetShown(show)
             if show then
                 -- Grow the row when its explanation needs more lines than planned
@@ -5191,7 +5197,6 @@ local function StackRows(items, startY)
             end
         end
     end
-    CloseTitle()
     return y
 end
 
@@ -5217,10 +5222,10 @@ function UI:BuildSettingsPanel(panel)
     local mem = CreateFrame("Frame", nil, content)
     mem:SetSize(SET_ROW_W, 100)
     panel.memberSec = mem
-    MakeHeader(mem, "|cff26a6f2Member Settings|r", "Personal preferences. They only change your own Vault Manager.")
+    MakeHeader(mem, "|cff26a6f2Member Settings|r", "Personal preferences. They only change your own Vault Manager.", "member")
     local memItems = {}
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Display|r", "display", "Window scale, minimap button, Ranking"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Display|r"))
     local rScale = MakeSettingRow(mem, "Window scale", "Size of the Vault Manager window. Drag the bottom-right corner to make it taller.")
     panel.scaleDropdown = AddRowDropdown(rScale, 110, SCALE_OPTIONS, function()
         local pct = math.floor((GetUIPrefs().uiScale or 1.0) * 100 + 0.5)
@@ -5248,7 +5253,7 @@ function UI:BuildSettingsPanel(panel)
     end)
     table.insert(memItems, rLegacy)
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Messages|r", "messages", "Chat messages and version notices"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Messages|r"))
     local rChat = MakeSettingRow(mem, "Chat messages", "Request updates, payments and scans in your chat. Errors are always shown.")
     panel.chatNotifCb = AddRowCheck(rChat, "Vault Manager messages in your chat.", function(cb)
         GetUIPrefs().enableChatNotifications = cb:GetChecked() and true or false
@@ -5261,7 +5266,7 @@ function UI:BuildSettingsPanel(panel)
     end)
     table.insert(memItems, rNewer)
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2My Requests|r", "myrequests", "How you receive your requests"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2My Requests|r"))
     local rDeliv = MakeSettingRow(mem, "Delivery preference", "Officers see this on your new requests.")
     panel.delivDropdown = AddRowDropdown(rDeliv, 140, DELIVERY_OPTIONS, function()
         return GetUIPrefs().deliveryPref or "NONE"
@@ -5271,7 +5276,7 @@ function UI:BuildSettingsPanel(panel)
     panel.delivRow = rDeliv
     table.insert(memItems, rDeliv)
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Sync & Diagnostics|r", "sync", "Sync status, members and versions"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Sync & Diagnostics|r"))
     local rSync = MakeSettingRow(mem, "Sync status", " ", 62)
     rSync.desc:SetWidth(440)
     panel.diagInfo = rSync.desc
@@ -5297,7 +5302,7 @@ function UI:BuildSettingsPanel(panel)
     AttachHelp(versionsBtn, "Shows which guild members run Vault Manager, which version, and whether their data was up to date when they last reported.")
     table.insert(memItems, rSync)
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Local Maintenance|r", "localmaint", "Window position and local cache"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Local Maintenance|r"))
     local rResetPos = MakeSettingRow(mem, "Window position", "Move the window and the minimap button back to their default place and size.")
     local resetPosBtn = CreateModernButton(rResetPos, 110, 22, "Reset")
     resetPosBtn:SetPoint("RIGHT", -10, 0)
@@ -5341,10 +5346,9 @@ function UI:BuildSettingsPanel(panel)
     local off = CreateFrame("Frame", nil, content)
     off:SetSize(SET_ROW_W, 100)
     panel.officerSec = off
-    local _, offDesc = MakeHeader(off, "|cffffaa00Officer Settings|r", "")
+    local _, offDesc = MakeHeader(off, "|cffffaa00Officer Settings|r", "", "officer")
     panel.officerStatus = offDesc
     local offItems = {}
-    table.insert(offItems, MakeGroupTitle(off, "|cffffaa00Officer Workflow|r", "officerflow", "Guild Bank auto-open, member whispers, mail"))
 
     local rAuto = MakeSettingRow(off, "Open at the Guild Bank", "Open Vault Manager automatically at the Guild Bank (on Requests when orders are waiting). Off: a small reminder instead.")
     panel.autoOpenBankCb = AddRowCheck(rAuto, "Open Vault Manager when you open the Guild Bank.", function(cb)
@@ -5376,7 +5380,7 @@ function UI:BuildSettingsPanel(panel)
     panel.adminNote = admDesc
     local admItems = {}
 
-    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Guild Bank tab rules|r", "tabrules", "Free-for-All: members pay nothing · % of AH: members pay a share (min 1g) · Locked: no requests"))
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Guild Bank tab rules|r", nil, "Free-for-All: members pay nothing · % of AH: members pay a share (min 1g) · Locked: no requests"))
     panel.tabRuleRows = {}
     for i = 1, 8 do
         local r = MakeSettingRow(adm, "Tab " .. i, " ")
@@ -5438,7 +5442,7 @@ function UI:BuildSettingsPanel(panel)
     panel.unpurchasedNote = unpurchased
     table.insert(admItems, unpurchased)
 
-    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Officer ranks|r", "officerranks", "Which ranks get officer functions"))
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Officer ranks|r"))
     local rRanks = MakeSettingRow(adm, "Extra officer ranks", "Only ranks with Officer Chat in Guild Control can be ticked. They can approve, withdraw and manage the Ledger, but not change Guild Configuration.", 56)
     rRanks.desc:SetWidth(290)
     panel.rankChecks = {}
@@ -5464,7 +5468,7 @@ function UI:BuildSettingsPanel(panel)
     panel.rankRow = rRanks
     table.insert(admItems, rRanks)
 
-    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Maintenance|r", "guildmaint", "Guild-wide reset"))
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Maintenance|r"))
     local rReset = MakeSettingRow(adm, "Guild-wide reset", " ")
     rReset.desc:SetWidth(440)
     panel.maintDesc = rReset.desc
@@ -5657,23 +5661,31 @@ function UI:RefreshSettings()
     end
 
     -- Stack everything in the scroll area
-    local memH = StackRows(panel.memberItems, 30)
+    -- Two collapsible sections: Member, and Officer (incl. Guild Configuration)
+    local memOpen = IsSectionOpen("member")
+    local offOpen = IsSectionOpen("officer")
+    UpdateSectionTitle(panel.memberSec)
+    UpdateSectionTitle(panel.officerSec)
+    local memH = StackRows(panel.memberItems, 34, memOpen)
     panel.memberSec:SetHeight(memH)
-    local offH = StackRows(panel.officerItems, 30)
+    local offH = StackRows(panel.officerItems, 34, offOpen)
     panel.officerSec:SetHeight(offH)
-    local admH = StackRows(panel.adminItems, 30)
+    local admH = StackRows(panel.adminItems, 34, offOpen)
     panel.adminSec:SetHeight(admH)
+    panel.adminSec:SetShown(offOpen)
 
     local top = 4
     panel.memberSec:ClearAllPoints()
     panel.memberSec:SetPoint("TOPLEFT", 6, -top)
-    top = top + memH + 16
+    top = top + memH + 12
     panel.officerSec:ClearAllPoints()
     panel.officerSec:SetPoint("TOPLEFT", 6, -top)
-    top = top + offH + 16
-    panel.adminSec:ClearAllPoints()
-    panel.adminSec:SetPoint("TOPLEFT", 6, -top)
-    top = top + admH + 10
+    top = top + offH + 12
+    if offOpen then
+        panel.adminSec:ClearAllPoints()
+        panel.adminSec:SetPoint("TOPLEFT", 6, -top)
+        top = top + admH + 10
+    end
     panel.scroll.content:SetHeight(top)
 end
 

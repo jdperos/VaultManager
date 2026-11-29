@@ -38,15 +38,16 @@ r.saveBtn:GetScript("OnClick")(r.saveBtn)
 local rule = VM:GetTabRule(1)
 check("tab rule saved as 40% of AH", rule.mode == "PERCENT" and rule.percent == 40)
 
--- Groups start collapsed; opening one shows its rows and is remembered
-local delivRow = panel.delivRow
-check("groups start collapsed", not delivRow:IsShown())
-local title
-for _, it in ipairs(panel.memberItems) do if it.groupKey == "myrequests" then title = it end end
-title:GetScript("OnClick")(title)
-check("opening a group shows its rows", delivRow:IsShown() and VM.db.uiPrefs.settingsOpen.myrequests == true)
-title:GetScript("OnClick")(title)
-check("closing it hides them again", not delivRow:IsShown())
+-- Two sections: Member open, Officer (with Guild Configuration) closed by default; remembered
+VM.db.uiPrefs.settingsOpen = nil
+VM.UI:RefreshSettings()
+check("member section open by default", panel.delivRow:IsShown())
+check("officer section closed by default", not panel.tabRuleRows[1]:IsShown() and not panel.adminSec:IsShown())
+VM.db.uiPrefs.settingsOpen = { member = false, officer = true }
+VM.UI:RefreshSettings()
+check("closing member hides its rows", not panel.delivRow:IsShown())
+check("opening officer shows guild configuration", panel.adminSec:IsShown() and panel.tabRuleRows[1]:IsShown())
+VM.db.uiPrefs.settingsOpen = nil
 
 -- Member: officer and guild sections dimmed
 M.playerRank = 3; M.playerName = "Mango"
