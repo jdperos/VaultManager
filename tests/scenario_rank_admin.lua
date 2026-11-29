@@ -57,3 +57,23 @@ check("older member listed as older", st["Mango"] and st["Mango"].versionState =
 VM.UI:ShowSyncStatus(); M.advance(1)
 VM.UI:Toggle(); VM.UI:SelectTab(6); M.advance(0.5)
 M.dumpErrors("compat")
+
+-- Members & Versions: a report from before our latest change is "pending", a newer report "current";
+-- opening the window asks members for their status and answers refresh it while open
+VM.Comms.peerVersions = {}
+local t0 = time()
+recv(string.format("VER|8|1|1.4.3||%d|%d|%d", 0, 0, 0), "Kaiju Noy")
+VM.db.inventory.lastScan = t0 + 120          -- our own bank scan after their report
+local st2 = {} for _, p in ipairs(VM.Comms:GetPeerStatusList()) do st2[p.name] = p end
+check("report from before our change is 'not confirmed yet'", st2["Kaiju Noy"] and st2["Kaiju Noy"].dataState == "pending")
+M.sent = {}
+VM.Comms.lastManualSyncAt = 0
+if _G["VaultManagerTabHelp"] then _G["VaultManagerTabHelp"]:Hide() end
+VM.UI:ShowSyncStatus(); M.advance(3)
+local asked = false for _, m in ipairs(M.sent) do if m:find("^HELLO|") then asked = true end end
+check("opening Members & Versions asks members for their status", asked)
+local before = _G["VaultManagerTabHelp"].body:GetText()
+recv(string.format("VER|8|1|1.4.3||%d|%d|%d", t0 + 120, VM.Comms:GetMaxTimestamp(VM.db.requests, "updatedAt"), VM.Comms:GetMaxTimestamp(VM.db.ledger, "updatedAt")), "Kaiju Noy")
+local after = _G["VaultManagerTabHelp"].body:GetText()
+check("answer refreshes the open window", after ~= before and after:find("data up to date") ~= nil)
+M.dumpErrors("sync status")

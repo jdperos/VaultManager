@@ -200,6 +200,7 @@ function Comms:GetPeerStatusList()
     local myInv = (VM.db and VM.db.inventory and VM.db.inventory.lastScan) or 0
     local myReq = self:GetMaxTimestamp(VM.db and VM.db.requests, "updatedAt")
     local myTx = self:GetMaxTimestamp(VM.db and VM.db.ledger, "updatedAt")
+    local myLatest = math.max(myInv, myReq, myTx)
     for name, info in pairs(Comms.peerVersions or {}) do
         if (info.at or 0) >= cutoff then
             local vs = "same"
@@ -216,6 +217,8 @@ function Comms:GetPeerStatusList()
                 local behind = (info.txTs < myTx) or ((info.reqTs or myReq) < myReq) or ((info.invTs or myInv) < myInv)
                 local ahead = (info.txTs > myTx) or ((info.reqTs or 0) > myReq) or ((info.invTs or 0) > myInv)
                 ds = behind and "behind" or (ahead and "ahead" or "current")
+                -- They reported before our latest change: not behind yet, just not confirmed
+                if ds == "behind" and (info.at or 0) <= myLatest + 5 then ds = "pending" end
             end
             list[#list + 1] = { name = name, addon = info.addon, build = info.build, proto = info.proto,
                 at = info.at, versionState = vs, dataState = ds }
@@ -240,6 +243,8 @@ local function RememberPeer(sender, fields)
     for k, v in pairs(fields) do p[k] = v end
     p.at = time()
     Comms.peerVersions[sender] = p
+    -- Members & Versions updates while it is open
+    if VM.UI and VM.UI.RefreshSyncStatus then VM.UI:RefreshSyncStatus() end
 end
 
 -- Answer a peer's HELLO with our version (once per peer per 10 min, random delay so a login does
@@ -247,7 +252,7 @@ end
 local verReplied = {}
 local function ScheduleVersionReply(sender)
     local nowGT = GetTime and GetTime() or 0
-    if verReplied[sender] and (nowGT - verReplied[sender]) < 600 then return end
+    if verReplied[sender] and (nowGT - verReplied[sender]) < 60 then return end
     verReplied[sender] = nowGT
     if C_Timer and C_Timer.After then
         C_Timer.After(2 + math.random() * 10, function() Comms:SendVersion() end)

@@ -844,7 +844,7 @@ local TAB_HELP = {
 
 local tabHelpFrame
 -- Members & Versions: who runs Vault Manager, which version, and whether their data was current
-function UI:ShowSyncStatus()
+local function BuildSyncStatusText()
     local list = (VM.Comms and VM.Comms.GetPeerStatusList) and VM.Comms:GetPeerStatusList() or {}
     local lines = {}
     local myBuild = VM.BUILD and (" |cffffaa00" .. (VM.BUILD:match("^(%S+)") or "") .. "|r") or ""
@@ -856,6 +856,7 @@ function UI:ShowSyncStatus()
     local DS = {
         reset = "|cffff5555missed the guild reset|r",
         behind = "|cffffaa00data behind yours|r",
+        pending = "|cffccccccyour latest change not confirmed yet|r",
         ahead = "|cff26a6f2has data you do not have yet|r",
         current = "|cff44dd77data up to date|r",
     }
@@ -870,10 +871,39 @@ function UI:ShowSyncStatus()
         table.insert(lines, string.format("%s  —  %s (%s)  —  %s  |cff777777(%dm ago)|r",
             VM:ColorizeName(p.name), ver, VS[p.versionState] or "", DS[p.dataState] or "", mins))
     end
-    table.insert(lines, "\n|cff999999Members report their version when they log in or change zone, and members on 1.5.1 or newer also answer when you log in. Members on older versions only show up after they log in. \"Data behind\" means they were missing some of your changes when they last reported; syncing usually catches them up within a few minutes.|r")
-    TAB_HELP.SYNC = { title = "Members & Versions", body = table.concat(lines, "\n") }
-    if tabHelpFrame and tabHelpFrame:IsShown() and tabHelpFrame.key == "SYNC" then tabHelpFrame:Hide() end
+    table.insert(lines, "\n|cff999999Opening this window asks online members for their status; answers come in over a few seconds (members on 1.5.1 or newer answer, older versions only report when they log in). \"Not confirmed yet\" means they last reported before your newest change; they normally receive it automatically. \"Data behind\" means they were missing older changes.|r")
+    return table.concat(lines, "\n")
+end
+
+-- Members & Versions: who runs Vault Manager, which version, and whether their data was current
+function UI:ShowSyncStatus()
+    TAB_HELP.SYNC = { title = "Members & Versions", body = BuildSyncStatusText() }
+    if tabHelpFrame and tabHelpFrame:IsShown() and tabHelpFrame.key == "SYNC" then
+        tabHelpFrame:Hide()
+        return
+    end
     self:ShowTabHelp("SYNC")
+    -- Ask online members for their current status (also syncs newer data); answers refresh the list
+    if VM.Comms and VM.Comms.RequestManualSync then VM.Comms:RequestManualSync() end
+    if tabHelpFrame and not tabHelpFrame.syncTicker then
+        tabHelpFrame.syncTicker = true
+        local acc = 0
+        tabHelpFrame:HookScript("OnUpdate", function(selfFrame, elapsed)
+            if selfFrame.key ~= "SYNC" then return end
+            acc = acc + elapsed
+            if acc >= 5 then
+                acc = 0
+                UI:RefreshSyncStatus()
+            end
+        end)
+    end
+end
+
+function UI:RefreshSyncStatus()
+    if not tabHelpFrame or not tabHelpFrame:IsShown() or tabHelpFrame.key ~= "SYNC" then return end
+    local text = BuildSyncStatusText()
+    TAB_HELP.SYNC = { title = "Members & Versions", body = text }
+    tabHelpFrame.body:SetText(text)
 end
 
 function UI:ShowTabHelp(key)
