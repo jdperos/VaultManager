@@ -74,3 +74,16 @@ recv(string.format("VER|8|%d|1.5.1||0|0|0", math.max(0, (VMr.db.dbEpoch or 2) - 
 M.advance(5)
 local relayed = false for _, m in ipairs(M.sent) do if m:find("^EPOCH|") then relayed = true end end
 check("old epoch in a version answer triggers the reset re-announce", relayed)
+
+-- Guild Master without a stored approver still re-announces, vouching for the reset themselves
+M.playerRank = 0; M.playerName = "Boss"
+VMr.db.epochApprovedBy = nil
+VMr.db.dbEpoch = math.max(VMr.db.dbEpoch or 1, 3)
+VMr.Comms.lastManualSyncAt = 0
+M.sent = {}
+M.advance(70)
+recv(string.format("VER|8|%d|1.5.2||0|0|0", 1), "Mango")
+M.advance(5)
+local gmRelay
+for _, m in ipairs(M.sent) do if m:find("^EPOCH|") then gmRelay = m end end
+check("GM re-announces with themselves as approver", gmRelay ~= nil and gmRelay:find("^EPOCH|%d+|Boss") ~= nil)

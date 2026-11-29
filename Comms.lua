@@ -415,8 +415,19 @@ function Comms:SendRaw(payload)
     return true
 end
 
+-- Who approved the current data epoch. A Guild Master can vouch for it themselves when the name was
+-- never stored on this client (receivers only accept an epoch approved by the Guild Master).
+function Comms:GetEpochApprover()
+    local by = VM.db and VM.db.epochApprovedBy
+    if by and by ~= "" then return by end
+    if (VM.db and (VM.db.dbEpoch or 1) > 1) and VM:IsGuildMaster() then
+        return VM:CanonicalActor(VM:GetPlayerName())
+    end
+    return nil
+end
+
 function Comms:BroadcastEpoch()
-    self:SendRaw(string.format("EPOCH|%d|%s|%d", VM.db.dbEpoch or 1, EscapeStr(VM.db.epochApprovedBy or ""), math.floor(tonumber(VM.db.epochAt) or 0)))
+    self:SendRaw(string.format("EPOCH|%d|%s|%d", VM.db.dbEpoch or 1, EscapeStr(self:GetEpochApprover() or ""), math.floor(tonumber(VM.db.epochAt) or 0)))
 end
 
 function Comms:BroadcastResetRequest()
@@ -575,10 +586,14 @@ function Comms:OnMessageReceived(msg, sender)
     if cmd == "VER" then
         -- A member still on an older data epoch missed a guild reset: admins re-announce it
         local verEpoch = tonumber(parts[3]) or 1
-        if verEpoch < (VM.db.dbEpoch or 1) and VM:IsAdmin() and VM.db.epochApprovedBy
-            and (GetTime() - lastEpochRelayAt) > 60 then
-            lastEpochRelayAt = GetTime()
-            self:BroadcastEpoch()
+        if verEpoch < (VM.db.dbEpoch or 1) and VM:IsAdmin() then
+            if not self:GetEpochApprover() then
+                VM:LogDebug("Cannot re-send the guild reset: no Guild Master approval stored on this client")
+            elseif (GetTime() - lastEpochRelayAt) > 60 then
+                lastEpochRelayAt = GetTime()
+                self:BroadcastEpoch()
+                VM:Print(string.format("%s missed the guild reset: re-sent it (epoch %d).", sender, VM.db.dbEpoch or 1))
+            end
         end
         RememberPeer(sender, {
             proto = tonumber(parts[2]) or 0,
@@ -694,9 +709,10 @@ function Comms:OnMessageReceived(msg, sender)
         local myEpoch = VM.db.dbEpoch or 1
         if peerEpoch < myEpoch then
             -- Peer missed a reset: admins re-announce the GM-approved epoch so it can catch up
-            if VM:IsAdmin() and VM.db.epochApprovedBy and (GetTime() - lastEpochRelayAt) > 60 then
+            if VM:IsAdmin() and self:GetEpochApprover() and (GetTime() - lastEpochRelayAt) > 60 then
                 lastEpochRelayAt = GetTime()
                 self:BroadcastEpoch()
+                VM:Print(string.format("%s missed the guild reset: re-sent it (epoch %d).", sender, VM.db.dbEpoch or 1))
             end
             return
         end

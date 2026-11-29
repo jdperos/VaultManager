@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.3-dev.1 (2026-11-29)"
+VM.BUILD = "1.5.3-dev.2 (2026-11-29)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -2143,7 +2143,8 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
         p("Scan state", S and S.scanState)
         p("Withdrawing", VM.Fulfillment and VM.Fulfillment.isWithdrawing)
         p("Officer / Admin / GM", tostring(VM:IsOfficer()) .. " / " .. tostring(VM:IsAdmin()) .. " / " .. tostring(VM:IsGuildMaster()))
-        p("Data epoch", tostring(VM.db and VM.db.dbEpoch))
+        local approver = VM.Comms and VM.Comms.GetEpochApprover and VM.Comms:GetEpochApprover()
+        p("Data epoch", string.format("%s (reset approved by %s)", tostring(VM.db and VM.db.dbEpoch), approver or "|cffff5555nobody stored|r"))
         p("Player / canonical", VM:GetPlayerName() .. " / " .. VM:CanonicalActor(VM:GetPlayerName()))
         p("Sync protocol", "v" .. tostring(VM.VERSION))
         p("Tabs / money log index", tostring(GetNumGuildBankTabs and GetNumGuildBankTabs()) .. " / " .. tostring((MAX_GUILDBANK_TABS or 8) + 1))
