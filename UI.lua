@@ -848,7 +848,7 @@ local function BuildSyncStatusText()
     local list = (VM.Comms and VM.Comms.GetPeerStatusList) and VM.Comms:GetPeerStatusList() or {}
     local lines = {}
     local myBuild = VM.BUILD and (" |cffffaa00" .. (VM.BUILD:match("^(%S+)") or "") .. "|r") or ""
-    table.insert(lines, string.format("You: |cffffffffv%s|r%s\n", VM:GetAddonVersion(), myBuild))
+    table.insert(lines, string.format("You: |cffffffffv%s|r%s  |cff999999(data epoch %d)|r\n", VM:GetAddonVersion(), myBuild, (VM.db and VM.db.dbEpoch) or 1))
     if #list == 0 then
         table.insert(lines, "|cff999999No other members with Vault Manager seen yet this session.|r")
     end
@@ -868,8 +868,10 @@ local function BuildSyncStatusText()
         local ver = (p.addon and p.addon ~= "") and ("v" .. p.addon) or "unknown"
         if p.build then ver = ver .. " |cffffaa00" .. p.build .. "|r" end
         local mins = math.floor((time() - (p.at or time())) / 60)
+        local ds = DS[p.dataState] or ""
+        if p.dataState == "reset" then ds = ds .. string.format(" |cff999999(epoch %d)|r", tonumber(p.epoch) or 1) end
         table.insert(lines, string.format("%s  —  %s (%s)  —  %s  |cff777777(%dm ago)|r",
-            VM:ColorizeName(p.name), ver, VS[p.versionState] or "", DS[p.dataState] or "", mins))
+            VM:ColorizeName(p.name), ver, VS[p.versionState] or "", ds, mins))
     end
     table.insert(lines, "\n|cff999999Opening this window asks online members for their status; answers come in over a few seconds (members on 1.5.1 or newer answer, older versions only report when they log in). \"Not confirmed yet\" means they last reported before your newest change; they normally receive it automatically. \"Data behind\" means they were missing older changes.|r")
     return table.concat(lines, "\n")

@@ -221,7 +221,7 @@ function Comms:GetPeerStatusList()
                 if ds == "behind" and (info.at or 0) <= myLatest + 5 then ds = "pending" end
             end
             list[#list + 1] = { name = name, addon = info.addon, build = info.build, proto = info.proto,
-                at = info.at, versionState = vs, dataState = ds }
+                at = info.at, epoch = info.epoch, versionState = vs, dataState = ds }
         end
     end
     table.sort(list, function(a, b) return a.name < b.name end)
@@ -440,6 +440,17 @@ function Comms:BroadcastEpoch()
     self:SendRaw(string.format("EPOCH|%d|%s|%d", VM.db.dbEpoch or 1, EscapeStr(self:GetEpochApprover() or ""), math.floor(tonumber(VM.db.epochAt) or 0)))
 end
 
+-- After re-sending a reset, ask for status again once peers may answer (they reply to the same
+-- sender at most once a minute), so Members & Versions shows who caught up
+function Comms:ScheduleStatusRecheck()
+    if self.statusRecheckPending or not (C_Timer and C_Timer.After) then return end
+    self.statusRecheckPending = true
+    C_Timer.After(65, function()
+        Comms.statusRecheckPending = nil
+        Comms:SendHello()
+    end)
+end
+
 function Comms:BroadcastResetRequest()
     local r = VM:GetPendingReset()
     if not r then return end
@@ -578,6 +589,8 @@ end
 
 function Comms:OnMessageReceived(msg, sender)
     if sender == VM:GetPlayerName() then return end
+    -- Our own messages echo back with the full two-word name while UnitName gives only the first word
+    if sender and sender:find(" ") and VM:CanonicalActor(sender) == VM:CanonicalActor(VM:GetPlayerName()) then return end
     if VM.isUnguilded then return end
 
     local parts = { strsplit("|", msg) }
@@ -603,6 +616,7 @@ function Comms:OnMessageReceived(msg, sender)
                 lastEpochRelayAt = GetTime()
                 self:BroadcastEpoch()
                 VM:Print(string.format("%s missed the guild reset: re-sent it (epoch %d).", sender, VM.db.dbEpoch or 1))
+                self:ScheduleStatusRecheck()
             end
         end
         RememberPeer(sender, {
@@ -723,6 +737,7 @@ function Comms:OnMessageReceived(msg, sender)
                 lastEpochRelayAt = GetTime()
                 self:BroadcastEpoch()
                 VM:Print(string.format("%s missed the guild reset: re-sent it (epoch %d).", sender, VM.db.dbEpoch or 1))
+                self:ScheduleStatusRecheck()
             end
             return
         end
