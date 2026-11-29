@@ -10,6 +10,9 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Members & Versions updates live:** Opening it asks online members for their status, and the list refreshes as answers come in. A member who last reported before your newest change is shown as *not confirmed yet* instead of *behind*.
 - **Officer ranks come from the game:** The *Extra officer ranks* setting is removed. The Guild Master and the officer rank always have full access, and any other rank the Guild Master gives officer rights in Guild Control (Officer Chat), for example a raid leader rank, gets Vault Manager's officer functions automatically.
 
+### Fixed
+- Opening the Guild Bank when nothing changed now updates *Vault scanned … ago* and who scanned it, for you and your guildmates, without sending the whole vault again.
+
 ## [1.5.1] - 2026-11-29
 
 ### Added

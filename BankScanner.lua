@@ -993,13 +993,33 @@ function Scanner:ScanBank()
     local inv = VM.db.inventory
     local currentSig = (inv and inv.tabs and next(inv.tabs)) and ContentSig(inv.tabs, inv.numTabs or numTabs) or nil
     if inv and currentSig == contentSig and (inv.lastScan or 0) > 0 then
-        if bankMoney > 0 and inv.gold ~= bankMoney then
-            inv.gold = bankMoney
-            if VM.Comms and VM.Comms.BroadcastInventoryGold then
+        -- Unchanged contents: the vault is confirmed as of now. Update the scan time and who scanned,
+        -- and tell guildmates with a tiny empty delta (no items) instead of the whole vault.
+        local base = inv.lastScan
+        local confirmAt = (GetServerTime and GetServerTime()) or time()
+        if confirmAt <= base then confirmAt = base + 1 end
+        local goldChanged = (bankMoney > 0 and inv.gold ~= bankMoney)
+        inv.lastScan, inv.lastScanTime = confirmAt, confirmAt
+        local pName = UnitName("player") or VM:GetPlayerName()
+        inv.lastScanBy, inv.scannedBy = pName, pName
+        inv.lastSyncedFrom = nil
+        inv.contentSig = contentSig
+        if bankMoney > 0 then inv.gold = bankMoney end
+        if VM.db.scanMetadata and VM.db.scanMetadata ~= inv then
+            VM.db.scanMetadata.lastScan, VM.db.scanMetadata.lastScanTime = confirmAt, confirmAt
+            VM.db.scanMetadata.lastScanBy, VM.db.scanMetadata.scannedBy = pName, pName
+        end
+        if VM.Comms then
+            local canDelta = VM.Comms.PeersSupportDelta and VM.Comms:PeersSupportDelta()
+            -- At most one vault message a minute (scans can run several times per visit)
+            if canDelta and (goldChanged or (confirmAt - (Scanner.lastInvBroadcastAt or 0)) >= 60) then
+                Scanner.lastInvBroadcastAt = confirmAt
+                VM.Comms:BroadcastInventoryDelta({ base = base, changes = {} })
+            elseif goldChanged and VM.Comms.BroadcastInventoryGold then
                 VM.Comms:BroadcastInventoryGold()
             end
-            if VM.UI then VM.UI:RefreshAll() end
         end
+        if VM.UI then VM.UI:RefreshAll() end
         return uniqueItemsCount
     end
 
@@ -1065,6 +1085,7 @@ function Scanner:ScanBank()
         VM.db.scanMetadata.scannedBy = pName
     end
 
+    Scanner.lastInvBroadcastAt = serverTime
     VM.Comms:BroadcastInventory(delta)
     if VM.UI then VM.UI:RefreshAll() end
     return uniqueItemsCount
