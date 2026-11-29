@@ -4,7 +4,7 @@
 
 All notable changes to **Vault Manager** will be documented in this file.
 
-## [1.5.1] - Unreleased
+## [1.5.1] - 2026-11-29
 
 ### Added
 - **Members & Versions:** *Settings > Sync & Diagnostics > Members & Versions* lists the guild members running Vault Manager, their version, and whether their data was up to date, behind, or missed a guild reset. Members who were already online when you log in now answer with their version.
