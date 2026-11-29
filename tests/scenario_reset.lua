@@ -64,3 +64,13 @@ check("GM decline clears request and is broadcast", VM:GetPendingReset() == nil 
 
 VM.UI:Toggle(); VM.UI:SelectTab(6); M.advance(1)
 M.dumpErrors("final")
+
+-- A member who missed the reset answers a status request (VER) with an old epoch: admins re-announce
+M.playerRank = 1; M.playerName = "Thallock"
+M.sent = {}
+local VMr = VaultManager
+VMr.db.epochApprovedBy = VMr.db.epochApprovedBy or "Boss"
+recv(string.format("VER|8|%d|1.5.1||0|0|0", math.max(0, (VMr.db.dbEpoch or 2) - 1)), "Mango")
+M.advance(5)
+local relayed = false for _, m in ipairs(M.sent) do if m:find("^EPOCH|") then relayed = true end end
+check("old epoch in a version answer triggers the reset re-announce", relayed)

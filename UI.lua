@@ -854,7 +854,7 @@ local function BuildSyncStatusText()
     end
     local VS = { older = "|cffff8844older version|r", newer = "|cff26a6f2newer version|r", same = "|cff44dd77same version|r" }
     local DS = {
-        reset = "|cffff5555missed the guild reset|r",
+        reset = "|cffff5555missed the guild reset (re-sent automatically by the Guild Master / officers)|r",
         behind = "|cffffaa00data behind yours|r",
         pending = "|cffccccccyour latest change not confirmed yet|r",
         ahead = "|cff26a6f2has data you do not have yet|r",

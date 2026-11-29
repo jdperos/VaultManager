@@ -573,6 +573,13 @@ function Comms:OnMessageReceived(msg, sender)
     local nowGT = GetTime and GetTime() or 0
 
     if cmd == "VER" then
+        -- A member still on an older data epoch missed a guild reset: admins re-announce it
+        local verEpoch = tonumber(parts[3]) or 1
+        if verEpoch < (VM.db.dbEpoch or 1) and VM:IsAdmin() and VM.db.epochApprovedBy
+            and (GetTime() - lastEpochRelayAt) > 60 then
+            lastEpochRelayAt = GetTime()
+            self:BroadcastEpoch()
+        end
         RememberPeer(sender, {
             proto = tonumber(parts[2]) or 0,
             epoch = tonumber(parts[3]) or 1,
