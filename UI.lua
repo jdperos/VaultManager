@@ -5053,13 +5053,35 @@ local function MakeHeader(parent, title, desc)
     return t, d
 end
 
-local function MakeGroupTitle(parent, text)
-    local f = CreateFrame("Frame", nil, parent)
-    f:SetSize(SET_ROW_W, 22)
+-- Collapsible group title. Groups start collapsed; the open/closed state is remembered per player.
+local function IsGroupOpen(key)
+    local open = GetUIPrefs().settingsOpen
+    return open and open[key] == true
+end
+
+local function MakeGroupTitle(parent, text, key, hint)
+    local f = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    f:SetSize(SET_ROW_W, 24)
+    ApplyModernBackdrop(f, THEME.headerBg, { 0, 0, 0, 0 })
     f.text = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    f.text:SetPoint("BOTTOMLEFT", 2, 3)
-    f.text:SetText(text)
+    f.text:SetPoint("LEFT", 6, 0)
+    f.groupLabel = text
+    f.hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    f.hint:SetPoint("LEFT", f.text, "RIGHT", 10, 0)
+    f.hint:SetPoint("RIGHT", -8, 0)
+    f.hint:SetJustifyH("LEFT")
+    f.hint:SetWordWrap(false)
+    f.hint:SetText(hint or "")
+    f.groupKey = key
     f.isGroupTitle = true
+    f:SetScript("OnClick", function(selfBtn)
+        local prefs = GetUIPrefs()
+        prefs.settingsOpen = prefs.settingsOpen or {}
+        prefs.settingsOpen[selfBtn.groupKey] = not prefs.settingsOpen[selfBtn.groupKey] or nil
+        UI:RefreshSettings()
+    end)
+    f:SetScript("OnEnter", function(selfBtn) selfBtn:SetBackdropColor(THEME.rowHover[1], THEME.rowHover[2], THEME.rowHover[3], 1) end)
+    f:SetScript("OnLeave", function(selfBtn) selfBtn:SetBackdropColor(THEME.headerBg[1], THEME.headerBg[2], THEME.headerBg[3], THEME.headerBg[4] or 1) end)
     return f
 end
 
@@ -5067,11 +5089,15 @@ end
 local function MakeSettingRow(parent, label, desc, height)
     local r = CreateFrame("Frame", nil, parent, "BackdropTemplate")
     r:SetSize(SET_ROW_W, height or (desc and 40 or 28))
+    r.baseHeight = height or (desc and 40 or 28)
+    r.minHeight = 0
+    r.wanted = true
     ApplyModernBackdrop(r, THEME.rowOdd, { 0, 0, 0, 0 })
     r.label = r:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     r.label:SetJustifyH("LEFT")
     r.label:SetText(label)
     if desc then
+        r.hasDesc = true
         r.label:SetPoint("TOPLEFT", 10, -6)
         r.desc = r:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
         r.desc:SetPoint("TOPLEFT", r.label, "BOTTOMLEFT", 0, -3)
@@ -5118,18 +5144,46 @@ local function AddRowDropdown(row, width, options, getValue, onSelect, help)
     return dd
 end
 
+local function groupOpenMark(title)
+    return IsGroupOpen(title.groupKey) and "|cff26a6f2[-]|r" or "|cff26a6f2[+]|r"
+end
+
 -- Stack rows and group titles from top to bottom with alternating backgrounds; returns the new y
 local function StackRows(items, startY)
     local y = startY
     local stripe = 0
+    local groupOpen = true
+    local currentTitle, groupCount = nil, 0
+    local function CloseTitle()
+        if currentTitle then
+            currentTitle.text:SetText(string.format("%s %s |cff888888(%d)|r", groupOpenMark(currentTitle), currentTitle.groupLabel, groupCount))
+        end
+    end
     for _, it in ipairs(items) do
-        if it:IsShown() then
+        if it.isGroupTitle == true then
+            CloseTitle()
+            currentTitle, groupCount = it, 0
+            groupOpen = IsGroupOpen(it.groupKey)
+            stripe = 0
+            it:Show()
             it:ClearAllPoints()
             it:SetPoint("TOPLEFT", 0, -y)
-            if it.isGroupTitle then
-                stripe = 0
-                y = y + it:GetHeight()
-            else
+            y = y + it:GetHeight() + 2
+        else
+            local show = (it.wanted ~= false)
+            if show then groupCount = groupCount + 1 end
+            show = show and groupOpen
+            it:SetShown(show)
+            if show then
+                -- Grow the row when its explanation needs more lines than planned
+                if it.hasDesc == true then
+                    local lh = tonumber(it.label:GetStringHeight()) or 14
+                    local dh = tonumber(it.desc:GetStringHeight()) or 0
+                    local need = 6 + lh + 3 + dh + 8
+                    it:SetHeight(math.max(tonumber(it.baseHeight) or 28, tonumber(it.minHeight) or 0, need))
+                end
+                it:ClearAllPoints()
+                it:SetPoint("TOPLEFT", 0, -y)
                 stripe = stripe + 1
                 local bg = (stripe % 2 == 0) and THEME.rowEven or THEME.rowOdd
                 if it.SetBackdropColor then it:SetBackdropColor(bg[1], bg[2], bg[3], bg[4] or 1) end
@@ -5137,6 +5191,7 @@ local function StackRows(items, startY)
             end
         end
     end
+    CloseTitle()
     return y
 end
 
@@ -5165,7 +5220,7 @@ function UI:BuildSettingsPanel(panel)
     MakeHeader(mem, "|cff26a6f2Member Settings|r", "Personal preferences. They only change your own Vault Manager.")
     local memItems = {}
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Display|r"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Display|r", "display", "Window scale, minimap button, Ranking"))
     local rScale = MakeSettingRow(mem, "Window scale", "Size of the Vault Manager window. Drag the bottom-right corner to make it taller.")
     panel.scaleDropdown = AddRowDropdown(rScale, 110, SCALE_OPTIONS, function()
         local pct = math.floor((GetUIPrefs().uiScale or 1.0) * 100 + 0.5)
@@ -5193,7 +5248,7 @@ function UI:BuildSettingsPanel(panel)
     end)
     table.insert(memItems, rLegacy)
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Messages|r"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Messages|r", "messages", "Chat messages and version notices"))
     local rChat = MakeSettingRow(mem, "Chat messages", "Request updates, payments and scans in your chat. Errors are always shown.")
     panel.chatNotifCb = AddRowCheck(rChat, "Vault Manager messages in your chat.", function(cb)
         GetUIPrefs().enableChatNotifications = cb:GetChecked() and true or false
@@ -5206,16 +5261,17 @@ function UI:BuildSettingsPanel(panel)
     end)
     table.insert(memItems, rNewer)
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2My Requests|r"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2My Requests|r", "myrequests", "How you receive your requests"))
     local rDeliv = MakeSettingRow(mem, "Delivery preference", "Officers see this on your new requests.")
     panel.delivDropdown = AddRowDropdown(rDeliv, 140, DELIVERY_OPTIONS, function()
         return GetUIPrefs().deliveryPref or "NONE"
     end, function(key)
         GetUIPrefs().deliveryPref = (key ~= "NONE") and key or nil
     end, "Mail: sent to you, usually with Cash on Delivery (you pay when you take it out of the mailbox). Trade: you meet the officer and pay in the trade window.")
+    panel.delivRow = rDeliv
     table.insert(memItems, rDeliv)
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Sync & Diagnostics|r"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Sync & Diagnostics|r", "sync", "Sync status, members and versions"))
     local rSync = MakeSettingRow(mem, "Sync status", " ", 62)
     rSync.desc:SetWidth(440)
     panel.diagInfo = rSync.desc
@@ -5241,7 +5297,7 @@ function UI:BuildSettingsPanel(panel)
     AttachHelp(versionsBtn, "Shows which guild members run Vault Manager, which version, and whether their data was up to date when they last reported.")
     table.insert(memItems, rSync)
 
-    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Local Maintenance|r"))
+    table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2Local Maintenance|r", "localmaint", "Window position and local cache"))
     local rResetPos = MakeSettingRow(mem, "Window position", "Move the window and the minimap button back to their default place and size.")
     local resetPosBtn = CreateModernButton(rResetPos, 110, 22, "Reset")
     resetPosBtn:SetPoint("RIGHT", -10, 0)
@@ -5288,6 +5344,7 @@ function UI:BuildSettingsPanel(panel)
     local _, offDesc = MakeHeader(off, "|cffffaa00Officer Settings|r", "")
     panel.officerStatus = offDesc
     local offItems = {}
+    table.insert(offItems, MakeGroupTitle(off, "|cffffaa00Officer Workflow|r", "officerflow", "Guild Bank auto-open, member whispers, mail"))
 
     local rAuto = MakeSettingRow(off, "Open at the Guild Bank", "Open Vault Manager automatically at the Guild Bank (on Requests when orders are waiting). Off: a small reminder instead.")
     panel.autoOpenBankCb = AddRowCheck(rAuto, "Open Vault Manager when you open the Guild Bank.", function(cb)
@@ -5319,7 +5376,7 @@ function UI:BuildSettingsPanel(panel)
     panel.adminNote = admDesc
     local admItems = {}
 
-    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Guild Bank tab rules|r  |cff888888Free-for-All: members pay nothing (100% still counts in the Ledger) · % of AH: members pay a share (min 1g) · Locked: no requests|r"))
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Guild Bank tab rules|r", "tabrules", "Free-for-All: members pay nothing · % of AH: members pay a share (min 1g) · Locked: no requests"))
     panel.tabRuleRows = {}
     for i = 1, 8 do
         local r = MakeSettingRow(adm, "Tab " .. i, " ")
@@ -5381,18 +5438,19 @@ function UI:BuildSettingsPanel(panel)
     panel.unpurchasedNote = unpurchased
     table.insert(admItems, unpurchased)
 
-    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Officer ranks|r"))
-    local rRanks = MakeSettingRow(adm, "Extra officer ranks", "Ranks with Officer Chat in the game's Guild Control can also approve, withdraw and manage the Ledger. Give a raid leader such a rank to let them work with requests. They cannot change Guild Configuration.", 70)
-    rRanks.desc:SetWidth(300)
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Officer ranks|r", "officerranks", "Which ranks get officer functions"))
+    local rRanks = MakeSettingRow(adm, "Extra officer ranks", "Only ranks with Officer Chat in Guild Control can be ticked. They can approve, withdraw and manage the Ledger, but not change Guild Configuration.", 56)
+    rRanks.desc:SetWidth(290)
     panel.rankChecks = {}
     for i = 1, 10 do
         local cb = CreateFrame("CheckButton", nil, rRanks, "UICheckButtonTemplate")
         cb:SetSize(20, 20)
         local col, rowN = (i - 1) % 3, math.floor((i - 1) / 3)
-        cb:SetPoint("TOPLEFT", 330 + col * 128, -6 - rowN * 20)
+        cb:SetPoint("TOPLEFT", 316 + col * 132, -6 - rowN * 22)
         cb.label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         cb.label:SetPoint("LEFT", cb, "RIGHT", 2, 0)
-        cb.label:SetWidth(104)
+        cb.label:SetWidth(110)
+        cb.label:SetWordWrap(false)
         cb.label:SetJustifyH("LEFT")
         cb:SetScript("OnClick", function(selfCb)
             if not selfCb.rankIndex then return end
@@ -5406,7 +5464,7 @@ function UI:BuildSettingsPanel(panel)
     panel.rankRow = rRanks
     table.insert(admItems, rRanks)
 
-    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Maintenance|r"))
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Maintenance|r", "guildmaint", "Guild-wide reset"))
     local rReset = MakeSettingRow(adm, "Guild-wide reset", " ")
     rReset.desc:SetWidth(440)
     panel.maintDesc = rReset.desc
@@ -5528,7 +5586,7 @@ function UI:RefreshSettings()
                     VM:SetOfficerRank(r.index, false)
                     VM:Print(string.format("%s no longer has officer rights in the game, so it was removed from the officer ranks.", r.name))
                 end
-                local suffix = fixed and " |cff888888(always)|r" or ((rights == false) and " |cff666666(no in-game rights)|r" or "")
+                local suffix = (rights == false) and " |cff666666(no rights)|r" or ""
                 cb.label:SetText(r.name .. suffix)
                 cb:SetChecked(VM:IsOfficerRank(r.index))
                 local editable = isAdmin and not fixed and rights ~= false
@@ -5541,7 +5599,7 @@ function UI:RefreshSettings()
             end
         end
         if panel.rankRow then
-            panel.rankRow:SetHeight(math.max(56, 12 + math.ceil(shown / 3) * 20))
+            panel.rankRow.minHeight = 14 + math.ceil(shown / 3) * 22
         end
     end
 
@@ -5550,10 +5608,10 @@ function UI:RefreshSettings()
     for i = 1, 8 do
         local r = panel.tabRuleRows[i]
         if i > 6 or not VM:IsTabPurchased(i) then
-            r:Hide()
+            r.wanted = false
             if i <= 6 then table.insert(unpurchasedTabs, i) end
         else
-            r:Show()
+            r.wanted = true
             local rule = VM:GetTabRule(i)
             local mode = rule.mode or "FREE"
             r.label:SetText(VM:FormatTabLabel(i))
@@ -5593,9 +5651,9 @@ function UI:RefreshSettings()
     end
     if #unpurchasedTabs > 0 then
         panel.unpurchasedNote.label:SetText(string.format("|cff888888%s: not purchased (buy them in the Guild Bank to set rules)|r", FormatTabRange(unpurchasedTabs)))
-        panel.unpurchasedNote:Show()
+        panel.unpurchasedNote.wanted = true
     else
-        panel.unpurchasedNote:Hide()
+        panel.unpurchasedNote.wanted = false
     end
 
     -- Stack everything in the scroll area

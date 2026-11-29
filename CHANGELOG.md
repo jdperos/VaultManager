@@ -19,7 +19,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Officer ranks follow the game's rank rights:** Extra officer ranks can only be ticked when the rank has Officer Chat in Guild Control. A rank that loses it also loses Vault Manager's officer functions. Give a raid leader such a rank to let them work with requests.
 - **Request again while an order waits for delivery:** A prepared order no longer blocks a new request for the same item, so another officer can fulfill it if the first one is away (the first officer uses *Return*).
 - The gold request window explains that it is also for reimbursements, e.g. raid consumables you made and handed out.
-- **Clearer Settings:** Every setting is one row with its name and a short explanation on the left and the choice on the right, grouped under Display, Messages, My Requests, Sync & Diagnostics and Local Maintenance. Window scale, delivery preference and tab rules are now dropdowns, and a tab rule shows *not saved* until you click *Save*.
+- **Clearer Settings:** Every setting is one row with its name and a short explanation on the left and the choice on the right, grouped under Display, Messages, My Requests, Sync & Diagnostics, Local Maintenance, Officer Workflow, tab rules, officer ranks and maintenance. Groups are collapsed when you open Settings; click a group to open it (remembered). Window scale, delivery preference and tab rules are now dropdowns, and a tab rule shows *not saved* until you click *Save*.
 - **Faster vault sync:** When only a few items changed, only those items are sent to guildmates instead of the whole vault, and an unchanged vault is not sent again at all. Members on older versions still receive the full vault.
 
 ### Fixed

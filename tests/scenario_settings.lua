@@ -38,6 +38,16 @@ r.saveBtn:GetScript("OnClick")(r.saveBtn)
 local rule = VM:GetTabRule(1)
 check("tab rule saved as 40% of AH", rule.mode == "PERCENT" and rule.percent == 40)
 
+-- Groups start collapsed; opening one shows its rows and is remembered
+local delivRow = panel.delivRow
+check("groups start collapsed", not delivRow:IsShown())
+local title
+for _, it in ipairs(panel.memberItems) do if it.groupKey == "myrequests" then title = it end end
+title:GetScript("OnClick")(title)
+check("opening a group shows its rows", delivRow:IsShown() and VM.db.uiPrefs.settingsOpen.myrequests == true)
+title:GetScript("OnClick")(title)
+check("closing it hides them again", not delivRow:IsShown())
+
 -- Member: officer and guild sections dimmed
 M.playerRank = 3; M.playerName = "Mango"
 local alphas = {}
