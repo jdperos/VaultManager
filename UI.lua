@@ -1018,7 +1018,7 @@ function UI:CreateGoldRequestModal()
     desc:SetPoint("TOPLEFT", 14, -34)
     desc:SetWidth(350)
     desc:SetJustifyH("LEFT")
-    desc:SetText("For purchases or expenses made on behalf of the guild bank. Charged to GUILD (not your personal balance).")
+    desc:SetText("For gold you spent for the guild, e.g. 40 flasks you made and handed out at a raid, or a purchase for the guild bank. Charged to GUILD, not your personal balance.")
 
     local catLbl = goldReqModalFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     catLbl:SetPoint("TOPLEFT", 14, -74)
@@ -5382,7 +5382,7 @@ function UI:BuildSettingsPanel(panel)
     table.insert(admItems, unpurchased)
 
     table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Officer ranks|r"))
-    local rRanks = MakeSettingRow(adm, "Extra officer ranks", "These ranks may approve, withdraw and manage the Ledger. They cannot change Guild Configuration. Withdrawing still needs the rank's Guild Bank rights in WoW.", 70)
+    local rRanks = MakeSettingRow(adm, "Extra officer ranks", "Ranks with Officer Chat in the game's Guild Control can also approve, withdraw and manage the Ledger. Give a raid leader such a rank to let them work with requests. They cannot change Guild Configuration.", 70)
     rRanks.desc:SetWidth(300)
     panel.rankChecks = {}
     for i = 1, 10 do
@@ -5399,7 +5399,7 @@ function UI:BuildSettingsPanel(panel)
             VM:SetOfficerRank(selfCb.rankIndex, selfCb:GetChecked() and true or false)
             UI:RefreshSettings()
         end)
-        AttachHelp(cb, "Members of this rank get the officer functions in Vault Manager. The Guild Master and the guild's officer rank always have full access.")
+        AttachHelp(cb, "Members of this rank get the officer functions in Vault Manager. Only ranks with Officer Chat in the game's Guild Control can be ticked: trust and rights go together. The Guild Master and the guild's officer rank always have full access.")
         cb:Hide()
         panel.rankChecks[i] = cb
     end
@@ -5521,9 +5521,17 @@ function UI:RefreshSettings()
                 shown = shown + 1
                 cb.rankIndex = r.index
                 local fixed = VM:IsAdminRank(r.index)
-                cb.label:SetText(r.name .. (fixed and " |cff888888(always)|r" or ""))
+                local rights = nil
+                if isAdmin and not fixed then rights = VM:RankHasOfficerRights(r.index) end
+                -- A rank that lost its in-game officer rights loses Vault Manager's officer functions
+                if rights == false and VM:IsOfficerRank(r.index) then
+                    VM:SetOfficerRank(r.index, false)
+                    VM:Print(string.format("%s no longer has officer rights in the game, so it was removed from the officer ranks.", r.name))
+                end
+                local suffix = fixed and " |cff888888(always)|r" or ((rights == false) and " |cff666666(no in-game rights)|r" or "")
+                cb.label:SetText(r.name .. suffix)
                 cb:SetChecked(VM:IsOfficerRank(r.index))
-                local editable = isAdmin and not fixed
+                local editable = isAdmin and not fixed and rights ~= false
                 if cb.SetEnabled then cb:SetEnabled(editable) end
                 cb.label:SetTextColor(editable and 1 or 0.6, editable and 1 or 0.6, editable and 1 or 0.6)
                 cb:Show()

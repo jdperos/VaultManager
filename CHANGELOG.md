@@ -15,10 +15,15 @@ All notable changes to **Vault Manager** will be documented in this file.
 - **Refund:** When a member puts a delivered item back in the Guild Bank, officers click *Refund* on the request. The sale and the returned item net to 0g, the amount the member paid is booked as refunded (the officer hands the gold back), and any remaining debt is cleared. The request then shows *Returned*.
 
 ### Changed
+- **Officers pay for their own requests too:** When an officer withdraws their own request (or anyone withdraws an approved request of their own by hand), the price is tracked as debt like any member's. Vault Manager offers *Pay now*, which deposits the amount in the Guild Bank; otherwise the request shows under *Unpaid*.
+- **Officer ranks follow the game's rank rights:** Extra officer ranks can only be ticked when the rank has Officer Chat in Guild Control. A rank that loses it also loses Vault Manager's officer functions. Give a raid leader such a rank to let them work with requests.
+- **Request again while an order waits for delivery:** A prepared order no longer blocks a new request for the same item, so another officer can fulfill it if the first one is away (the first officer uses *Return*).
+- The gold request window explains that it is also for reimbursements, e.g. raid consumables you made and handed out.
 - **Clearer Settings:** Every setting is one row with its name and a short explanation on the left and the choice on the right, grouped under Display, Messages, My Requests, Sync & Diagnostics and Local Maintenance. Window scale, delivery preference and tab rules are now dropdowns, and a tab rule shows *not saved* until you click *Save*.
 - **Faster vault sync:** When only a few items changed, only those items are sent to guildmates instead of the whole vault, and an unchanged vault is not sent again at all. Members on older versions still receive the full vault.
 
 ### Fixed
+- The withdraw lock (one officer withdrawing a request at a time) uses the server clock, so it also works when players' computer clocks differ.
 - **Faster Requests, Ledger and Ranking tabs:** Debt, payments and refunds are looked up from one index instead of scanning the whole Ledger for every request, and auction prices are remembered for a short time.
 - Fixed *Complete* recording a member's payment twice when clicked twice.
 - Fixed a member being able to cancel, or another officer reject, a request while an officer is withdrawing it, which left the withdrawn items without a request.

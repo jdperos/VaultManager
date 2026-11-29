@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.5.1-dev.12 (2026-11-29)"
+VM.BUILD = "1.5.1-dev.13 (2026-11-29)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -558,10 +558,50 @@ end
 
 -- Admin (Guild Master / built-in officer rank): choose which additional ranks get officer functions
 -- (e.g. "Raid Leader", "Officer Alt"). Delegated ranks can never change this setting themselves.
+-- Trust follows the in-game rank: an extra rank only gets Vault Manager's officer functions when it
+-- can read the officer chat in Guild Control. Returns true / false, or nil when this client cannot
+-- read rank permissions (then the Guild Master's choice is used as is).
+local officerChatFlagIndex
+local function OfficerChatFlagIndex()
+    if officerChatFlagIndex then return officerChatFlagIndex end
+    for i = 1, 24 do
+        local label = _G["GUILDCONTROL_OPTION" .. i]
+        if type(label) == "string" then
+            local l = label:lower()
+            if l:find("officer") and l:find("listen") then
+                officerChatFlagIndex = i
+                return i
+            end
+        end
+    end
+    officerChatFlagIndex = 3   -- standard order: guild chat listen/speak, officer chat listen
+    return officerChatFlagIndex
+end
+
+function VM:RankHasOfficerRights(rankIndex)
+    if type(rankIndex) ~= "number" then return nil end
+    if self:IsAdminRank(rankIndex) then return true end
+    if not GuildControlSetRank or not GuildControlGetRankFlags then return nil end
+    local ok, flags = pcall(function()
+        GuildControlSetRank(rankIndex + 1)
+        local first = GuildControlGetRankFlags(rankIndex + 1)
+        if type(first) == "table" then return first end
+        return { GuildControlGetRankFlags(rankIndex + 1) }
+    end)
+    if not ok or type(flags) ~= "table" or #flags == 0 then return nil end
+    local v = flags[OfficerChatFlagIndex()]
+    if v == nil then return nil end
+    return (v == true or v == 1) and true or false
+end
+
 function VM:SetOfficerRank(rankIndex, isOfficer)
     if type(rankIndex) ~= "number" or self:IsAdminRank(rankIndex) then return end
     if not self:IsAdmin() then
         self:Print("|cffff4444Only the Guild Master and the guild's officer rank can change officer ranks.|r")
+        return
+    end
+    if isOfficer and self:RankHasOfficerRights(rankIndex) == false then
+        self:Print("|cffff4444This rank has no officer rights in the game. Give it Officer Chat in Guild Control first.|r")
         return
     end
     local ranks = {}

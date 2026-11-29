@@ -18,12 +18,23 @@ local whisperedInCurrentTrade = {}
 -- Local (per officer) workflow progress: Fill Mail / Fill Trade was clicked for these PREPARED requests
 Fulfillment.fulfillStarted = {}
 
-local OPEN_STATUSES = { PENDING = true, APPROVED = true, PREPARED = true }
+-- Open requests that block a second request for the same item. PREPARED does not block: if the officer
+-- holding it is away, the member can request again and another officer fulfills it (the first one
+-- uses Return).
+local OPEN_STATUSES = { PENDING = true, APPROVED = true }
 
 -- Payment tracking for Mail (CoD) and manual completions starts with this build (older requests are not
 -- retroactively shown as unpaid). Generic timestamp, not guild-specific.
 VM.PAYMENT_TRACKING_SINCE = 1764288000
+-- Own withdrawals (an officer withdrawing their own request, or a request matched to a manual
+-- withdrawal) are tracked as debt from this build on.
+VM.SELF_DEBT_SINCE = 1764374400
 local CLAIM_TTL = 120
+
+-- Withdraw claims use the server clock, which is the same for every client (local clocks can differ)
+local function ServerNow()
+    return (GetServerTime and GetServerTime()) or time()
+end
 Fulfillment.prepareBusy = false
 
 -- Another officer is currently withdrawing this APPROVED request (claim broadcast before withdrawing)
@@ -41,14 +52,14 @@ function Fulfillment:GetActiveClaim(req)
     if not req or req.status ~= "APPROVED" then return nil end
     local by = req.preparedBy or ""
     if by == "" then return nil end
-    if (time() - (tonumber(req.preparedAt) or 0)) > CLAIM_TTL then return nil end
+    if (ServerNow() - (tonumber(req.preparedAt) or 0)) > CLAIM_TTL then return nil end
     return by
 end
 
 local function SetClaim(req, name)
     local now = time()
     req.preparedBy = name or ""
-    req.preparedAt = name and now or 0
+    req.preparedAt = name and ServerNow() or 0
     req.updatedAt = now
     VM.Comms:BroadcastRequest(req)
 end
@@ -794,6 +805,8 @@ function Fulfillment:GetOwedAmount(req, ignoreStatus)
             -- always tracked
         elseif (m == "MAIL" or m == "MANUAL") and (tonumber(req.completedAt) or 0) >= VM.PAYMENT_TRACKING_SINCE then
             -- CoD awaiting receipt / manual delivery not (yet) paid
+        elseif m == "BANK" and (tonumber(req.completedAt) or 0) >= VM.SELF_DEBT_SINCE then
+            -- Own withdrawal (officer's own request, or a request matched to a manual withdrawal)
         else
             return 0
         end
@@ -804,6 +817,47 @@ function Fulfillment:GetOwedAmount(req, ignoreStatus)
     if VM.Ledger and VM.Ledger.IsSaleCancelled and VM.Ledger:IsSaleCancelled(req.id) then return 0 end
     local settled = (VM.Ledger and VM.Ledger.GetSettledForRequest) and VM.Ledger:GetSettledForRequest(req.id) or 0
     return math.max(0, expected - settled)
+end
+
+-- An officer withdrew their own request: the price is owed like any member's. Offer to pay it right
+-- away (deposited in the Guild Bank; booked as the officer's payment and then as a transfer).
+function Fulfillment:OfferOwnPayment(reqID)
+    local req = VM.db.requests[reqID]
+    local owed = req and self:GetOwedAmount(req) or 0
+    if owed <= 0 then return end
+    VM:Print(string.format("|cffffaa00You owe %s for your own request. Pay it now, or later with Paid on the request.|r", VM:FormatMoney(owed)))
+    if not StaticPopupDialogs or not StaticPopup_Show then return end
+    StaticPopupDialogs["VAULTMANAGER_PAY_OWN"] = StaticPopupDialogs["VAULTMANAGER_PAY_OWN"] or {
+        text = "Your own request costs %s.\n\nDeposit it in the Guild Bank now?",
+        button1 = "Pay now",
+        button2 = "Later",
+        OnAccept = function(dialog, data)
+            local d = data or dialog.data
+            if d and d.reqID then Fulfillment:PayOwnRequest(d.reqID) end
+        end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+        preferredIndex = 3,
+    }
+    local dlg = StaticPopup_Show("VAULTMANAGER_PAY_OWN", VM:FormatMoneyPlain(owed))
+    if dlg then dlg.data = { reqID = reqID } end
+end
+
+function Fulfillment:PayOwnRequest(reqID)
+    local req = VM.db.requests[reqID]
+    local owed = req and self:GetOwedAmount(req) or 0
+    if owed <= 0 then return end
+    if ((GetMoney and GetMoney()) or 0) < owed then
+        VM:Print(string.format("|cffff4444You need %s in your bags. It stays as debt on the request (Paid when you settle it).|r", VM:FormatMoney(owed)))
+        return
+    end
+    if not DepositGuildBankMoney then return end
+    -- Recorded as your payment, held by you until the deposit shows up in the bank log (then a transfer)
+    VM.Ledger:RecordPayment(req.requester, owed, VM:GetPlayerName(), "BANK", nil, req.id)
+    DepositGuildBankMoney(owed)
+    VM:Print(string.format("Paid %s for your own request.", VM:FormatMoney(owed)))
+    if VM.UI then VM.UI:RefreshAll() end
 end
 
 -- Refund: the member put the item back in the Guild Bank and gets their gold back.
@@ -1113,6 +1167,7 @@ function Fulfillment:FinalizePreparedState(req, withdrawnFromBank)
             method = "BANK"
         })
         VM:Print("Withdrew your own request directly from the Guild Bank — marked Fulfilled.")
+        self:OfferOwnPayment(req.id)
         return
     end
 

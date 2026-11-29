@@ -57,3 +57,43 @@ recv(string.format("TX|FAKE1|IN|Mango Tidecaller|0|1|500000|0|%d|Mango|PAYMENT|G
 recv(string.format("TX|FAKE2|OUT|Mango Tidecaller|0|1|500000|0|%d|Mango|REFUND|Gold Withdrawal|GOLD|0|%d", time(), time()), "Mango Tidecaller")
 check("member PAYMENT/REFUND messages ignored", VM.db.ledger.FAKE1 == nil and VM.db.ledger.FAKE2 == nil)
 M.dumpErrors("final")
+
+-- 5) Officer ranks follow in-game rights (Officer Chat in Guild Control)
+local rankFlags = { [3] = { true, true, false } }   -- rank order 3 (Raid Leader): no officer chat
+_G.GuildControlSetRank = function(order) _G.__selRank = order end
+_G.GuildControlGetRankFlags = function() local f = rankFlags[_G.__selRank] or { true, true, true } return unpack(f) end
+VM:SetOfficerRank(2, false)
+VM:SetOfficerRank(2, true)
+check("rank without officer chat cannot be an officer rank", not VM:IsOfficerRank(2))
+rankFlags[3] = { true, true, true }
+VM:SetOfficerRank(2, true)
+check("rank with officer chat can be an officer rank", VM:IsOfficerRank(2))
+rankFlags[3] = { true, true, false }
+VM.UI:Toggle(); VM.UI:SelectTab(6); M.advance(1)
+check("rank that lost its rights is removed when settings refresh", not VM:IsOfficerRank(2))
+_G.GuildControlSetRank, _G.GuildControlGetRankFlags = nil, nil
+
+-- 6) Officer's own request is debt; Pay now records the payment and deposits it
+VM.SELF_DEBT_SINCE = 0
+local own = mk("O1", "FULFILLED", { requester = VM:GetPlayerName(), completedMethod = "BANK", completedAt = time() })
+check("own withdrawal is owed", VM.Fulfillment:GetOwedAmount(own) == 50000)
+local deposited = 0
+_G.DepositGuildBankMoney = function(c) deposited = deposited + c end
+VM.Fulfillment:PayOwnRequest("O1")
+check("pay now records payment and deposits", VM.Fulfillment:GetOwedAmount(own) == 0 and deposited == 50000 and VM.Ledger:GetHeldCash(VM:GetPlayerName()) >= 50000)
+
+-- 7) A PREPARED request does not block a new request for the same item
+mk("X1", "PREPARED", { requester = VM:GetPlayerName(), preparedBy = "Raidboss Lead", preparedAt = time() })
+local qty = VM.Fulfillment:GetMyOpenRequestCount(19146, 1)
+check("prepared request does not block a new one", qty == 0)
+
+-- 8) Claim age uses the server clock (a local clock off by an hour does not matter)
+local realTime = time
+local realServer = _G.GetServerTime
+_G.GetServerTime = function() return 2000000000 end
+local c1 = mk("CL1", "APPROVED", { preparedBy = "Raidboss Lead", preparedAt = 2000000000 - 30 })
+check("claim active by server time", VM.Fulfillment:GetActiveClaim(c1) == "Raidboss Lead")
+c1.preparedAt = 2000000000 - 600
+check("claim expired by server time", VM.Fulfillment:GetActiveClaim(c1) == nil)
+_G.GetServerTime = realServer
+M.dumpErrors("rules")
