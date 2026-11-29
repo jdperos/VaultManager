@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 8
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = nil
+VM.BUILD = "1.5.2-dev.1 (2026-11-29)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -592,6 +592,42 @@ function VM:RankHasOfficerRights(rankIndex)
     local v = flags[OfficerChatFlagIndex()]
     if v == nil then return nil end
     return (v == true or v == 1) and true or false
+end
+
+-- Officer functions follow the game: besides the Guild Master and the officer rank, every rank the
+-- Guild Master gave officer rights in Guild Control (Officer Chat) gets them automatically. An admin
+-- client that can read rank permissions keeps the shared list (ORANKS) in line with the game.
+local lastRankSyncAt = 0
+function VM:SyncOfficerRanksFromGame(force)
+    if not self.db or not self:IsAdmin() then return end
+    local nowGT = (GetTime and GetTime()) or 0
+    if not force and (nowGT - lastRankSyncAt) < 60 then return end
+    lastRankSyncAt = nowGT
+    local ranks, names = {}, {}
+    for _, r in ipairs(self:GetGuildRankList()) do
+        if not self:IsAdminRank(r.index) then
+            local has = self:RankHasOfficerRights(r.index)
+            if has == nil then return end   -- this client cannot read rank permissions: change nothing
+            if has then
+                ranks[r.index] = true
+                table.insert(names, r.name)
+            end
+        end
+    end
+    local cur = (type(self.db.officerRanks) == "table" and self.db.officerRanks.ranks) or {}
+    local same = true
+    for idx in pairs(ranks) do if not cur[idx] then same = false end end
+    for idx, on in pairs(cur) do if on and not ranks[idx] then same = false end end
+    if same then return end
+    self.db.officerRanks = { ranks = ranks, updatedAt = time(), updatedBy = self:GetPlayerName() }
+    if self.Comms and self.Comms.BroadcastOfficerRanks then self.Comms:BroadcastOfficerRanks() end
+    self:ValidateTabRules()
+    if #names > 0 then
+        self:Print("Officer functions also apply to: " .. table.concat(names, ", ") .. " (officer rights in Guild Control).")
+    else
+        self:Print("Officer functions apply to the Guild Master and the officer rank (no other rank has officer rights in Guild Control).")
+    end
+    if self.UI then self.UI:RefreshAll() end
 end
 
 function VM:SetOfficerRank(rankIndex, isOfficer)
@@ -2344,6 +2380,7 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
                 end
                 VM:UpdateRosterCache()
                 VM:ValidateTabRules()
+                VM:SyncOfficerRanksFromGame()
                 local f = _G["VaultManagerMainFrame"]
                 if f and f:IsShown() and VM.UI then
                     VM.UI:RefreshAll()

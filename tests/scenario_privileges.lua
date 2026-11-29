@@ -58,20 +58,23 @@ recv(string.format("TX|FAKE2|OUT|Mango Tidecaller|0|1|500000|0|%d|Mango|REFUND|G
 check("member PAYMENT/REFUND messages ignored", VM.db.ledger.FAKE1 == nil and VM.db.ledger.FAKE2 == nil)
 M.dumpErrors("final")
 
--- 5) Officer ranks follow in-game rights (Officer Chat in Guild Control)
-local rankFlags = { [3] = { true, true, false } }   -- rank order 3 (Raid Leader): no officer chat
+-- 5) Officer ranks follow the game automatically (Officer Chat in Guild Control), no Settings option
+local rankFlags = { [3] = { true, true, true } }   -- rank order 3 = Raid Leader has officer chat
 _G.GuildControlSetRank = function(order) _G.__selRank = order end
-_G.GuildControlGetRankFlags = function() local f = rankFlags[_G.__selRank] or { true, true, true } return unpack(f) end
-VM:SetOfficerRank(2, false)
-VM:SetOfficerRank(2, true)
-check("rank without officer chat cannot be an officer rank", not VM:IsOfficerRank(2))
-rankFlags[3] = { true, true, true }
-VM:SetOfficerRank(2, true)
-check("rank with officer chat can be an officer rank", VM:IsOfficerRank(2))
+_G.GuildControlGetRankFlags = function() local f = rankFlags[_G.__selRank] or { true, true, false } return unpack(f) end
+VM.db.officerRanks = nil
+VM:SyncOfficerRanksFromGame(true)
+check("rank with officer chat gets officer functions automatically", VM:IsOfficerRank(2) and not VM:IsOfficerRank(3))
 rankFlags[3] = { true, true, false }
-VM.UI:Toggle(); VM.UI:SelectTab(6); M.advance(1)
-check("rank that lost its rights is removed when settings refresh", not VM:IsOfficerRank(2))
+VM:SyncOfficerRanksFromGame(true)
+check("rank that lost officer chat loses them again", not VM:IsOfficerRank(2))
+-- A client that cannot read rank permissions changes nothing
 _G.GuildControlSetRank, _G.GuildControlGetRankFlags = nil, nil
+VM:SetOfficerRank(2, true)
+VM:SyncOfficerRanksFromGame(true)
+check("unknown permissions leave the list unchanged", VM:IsOfficerRank(2))
+VM.UI:Toggle(); VM.UI:SelectTab(6); M.advance(1)
+check("no officer rank section in Settings", _G["VaultManagerMainFrame"].panels[6].rankChecks == nil or type(_G["VaultManagerMainFrame"].panels[6].rankChecks) ~= "table" or #_G["VaultManagerMainFrame"].panels[6].rankChecks == 0)
 
 -- 6) Officer's own request is debt; Pay now records the payment and deposits it
 VM.SELF_DEBT_SINCE = 0

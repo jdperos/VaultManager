@@ -5514,32 +5514,6 @@ function UI:BuildSettingsPanel(panel)
     panel.unpurchasedNote = unpurchased
     table.insert(admItems, unpurchased)
 
-    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Officer ranks|r"))
-    local rRanks = MakeSettingRow(adm, "Extra officer ranks", "Only ranks with Officer Chat in Guild Control can be ticked. They can approve, withdraw and manage the Ledger, but not change Guild Configuration.", 56)
-    rRanks.desc:SetWidth(290)
-    panel.rankChecks = {}
-    for i = 1, 10 do
-        local cb = CreateFrame("CheckButton", nil, rRanks, "UICheckButtonTemplate")
-        cb:SetSize(20, 20)
-        local col, rowN = (i - 1) % 3, math.floor((i - 1) / 3)
-        cb:SetPoint("TOPLEFT", 316 + col * 132, -6 - rowN * 22)
-        cb.label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        cb.label:SetPoint("LEFT", cb, "RIGHT", 2, 0)
-        cb.label:SetWidth(110)
-        cb.label:SetWordWrap(false)
-        cb.label:SetJustifyH("LEFT")
-        cb:SetScript("OnClick", function(selfCb)
-            if not selfCb.rankIndex then return end
-            VM:SetOfficerRank(selfCb.rankIndex, selfCb:GetChecked() and true or false)
-            UI:RefreshSettings()
-        end)
-        AttachHelp(cb, "Members of this rank get the officer functions in Vault Manager. Only ranks with Officer Chat in the game's Guild Control can be ticked: trust and rights go together. The Guild Master and the guild's officer rank always have full access.")
-        cb:Hide()
-        panel.rankChecks[i] = cb
-    end
-    panel.rankRow = rRanks
-    table.insert(admItems, rRanks)
-
     table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Maintenance|r"))
     local rReset = MakeSettingRow(adm, "Guild-wide reset", " ")
     rReset.desc:SetWidth(440)
@@ -5643,39 +5617,6 @@ function UI:RefreshSettings()
             panel.maintDesc:SetText(string.format("|cffffaa00Reset requested by %s, waiting for the Guild Master's approval.|r", pending.by or "?"))
         else
             panel.maintDesc:SetText("Clears Ledger, requests and vault for everyone. Requested by the Guild Master or officer rank (type RESET), approved by the Guild Master (type RESET).")
-        end
-    end
-
-    if panel.rankChecks then
-        local ranks = VM:GetGuildRankList()
-        local shown = 0
-        for i, cb in ipairs(panel.rankChecks) do
-            local r = ranks[i]
-            if r then
-                shown = shown + 1
-                cb.rankIndex = r.index
-                local fixed = VM:IsAdminRank(r.index)
-                local rights = nil
-                if isAdmin and not fixed then rights = VM:RankHasOfficerRights(r.index) end
-                -- A rank that lost its in-game officer rights loses Vault Manager's officer functions
-                if rights == false and VM:IsOfficerRank(r.index) then
-                    VM:SetOfficerRank(r.index, false)
-                    VM:Print(string.format("%s no longer has officer rights in the game, so it was removed from the officer ranks.", r.name))
-                end
-                local suffix = (rights == false) and " |cff666666(no rights)|r" or ""
-                cb.label:SetText(r.name .. suffix)
-                cb:SetChecked(VM:IsOfficerRank(r.index))
-                local editable = isAdmin and not fixed and rights ~= false
-                if cb.SetEnabled then cb:SetEnabled(editable) end
-                cb.label:SetTextColor(editable and 1 or 0.6, editable and 1 or 0.6, editable and 1 or 0.6)
-                cb:Show()
-            else
-                cb.rankIndex = nil
-                cb:Hide()
-            end
-        end
-        if panel.rankRow then
-            panel.rankRow.minHeight = 14 + math.ceil(shown / 3) * 22
         end
     end
 
