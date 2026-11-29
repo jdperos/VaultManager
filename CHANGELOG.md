@@ -4,7 +4,7 @@
 
 All notable changes to **Vault Manager** will be documented in this file.
 
-## [1.5.2] - Unreleased
+## [1.5.2] - 2026-11-29
 
 ### Changed
 - **Members & Versions updates live:** Opening it asks online members for their status, and the list refreshes as answers come in. A member who last reported before your newest change is shown as *not confirmed yet* instead of *behind*.
