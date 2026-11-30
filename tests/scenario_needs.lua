@@ -180,3 +180,10 @@ check("an item looked up once is remembered by name", #orb == 1 and orb[1].id ==
 local n3, e3 = Needs:CreateNeed({ itemID = 12363, qty = 10 })
 check("need can be created for an item nobody has", n3 ~= nil and e3 == nil)
 M.dumpErrors("unknown items")
+
+-- 14) Typing an unknown name explains that only seen items can be found by name
+VM.UI:ShowNewNeed(); M.advance(1)
+local nf = _G["VaultManagerNewNeed"]
+nf.itemBox:SetText("Zzunknown Item"); nf:UpdatePreview()
+check("unknown name explains seen-before rule", (nf.itemHint:GetText() or ""):find("seen before") ~= nil)
+M.dumpErrors("hint")

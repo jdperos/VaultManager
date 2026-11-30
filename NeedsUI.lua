@@ -96,6 +96,7 @@ UI.TAB_HELP.NEEDS = {
         "• Item tooltips show when the guild needs an item. Notices can be turned off in Settings.\n\n" ..
         "|cffffaa00Officers|r\n" ..
         "• |cff26a6f2+ New Need|r: a fixed amount, or a stock level to keep in the bank (the need refills itself from the vault count).\n" ..
+        "• Choosing the item: shift-click, drag, Pick, or type its item ID. A name only finds items your game has seen before (bags, bank, Guild Bank, chat links, Ledger, earlier lookups). For anything else type the item ID (e.g. from Wowhead) or shift-click a link once; after that the name works too.\n" ..
         "• Paid offers: |cff26a6f2Approve|r locks the AH price. After the deposit, |cff26a6f2Pay|r adds the payout to Requests (Withdraw, then Mail or Trade) or |cff26a6f2Keep|r books it as a donation.\n" ..
         "• Members without deposit rights can mail the items to an officer; reassign the officer's deposit to the member in the Ledger.",
 }
@@ -662,7 +663,13 @@ function UI:ShowNewNeed(editNeed)
                 end
             else
                 self.itemIcon:Hide()
-                self.itemHint:SetText("Shift-click, drag or Pick an item, or type its name or item ID. Not in your bags or the bank? Shift-click a link in chat or at the Auction House, or type the item ID (e.g. from Wowhead).")
+                local typed = strtrim(self.itemBox:GetText() or "")
+                if #typed >= 2 and not tonumber(typed) and #Needs:GetPickableItems(typed) == 0 then
+                    -- The client has no name search: only items it has seen can be found by name
+                    self.itemHint:SetText("|cffffaa00No item found by that name.|r Names only work for items you have seen before. Type the item ID (e.g. from Wowhead) or shift-click a link once; after that the name works too.")
+                else
+                    self.itemHint:SetText("Shift-click, drag or Pick an item, or type its item ID. Typing a name only finds items you have seen before (bags, bank, Guild Bank, chat links, Ledger).")
+                end
             end
         end
 
