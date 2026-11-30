@@ -507,7 +507,7 @@ function UI:ShowNewNeed(editNeed)
     if not newNeedFrame then
         local f = CreateFrame("Frame", "VaultManagerNewNeed", UIParent, "BackdropTemplate")
         newNeedFrame = f
-        f:SetSize(400, 330)
+        f:SetSize(400, 344)
         f:SetPoint("CENTER")
         f:SetFrameStrata("FULLSCREEN_DIALOG")
         f:SetFrameLevel(200)
@@ -567,8 +567,10 @@ function UI:ShowNewNeed(editNeed)
         f.itemHint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
         f.itemHint:SetPoint("TOPLEFT", 130, y)
         f.itemHint:SetWidth(250)
+        f.itemHint:SetHeight(28)
+        f.itemHint:SetJustifyV("TOP")
         f.itemHint:SetJustifyH("LEFT")
-        y = y - 20
+        y = y - 34
 
         local function Dropdown(text, width, options, field)
             Lbl(text)
@@ -660,7 +662,7 @@ function UI:ShowNewNeed(editNeed)
                 end
             else
                 self.itemIcon:Hide()
-                self.itemHint:SetText("Shift-click, drag or Pick an item, or type its name or item ID.")
+                self.itemHint:SetText("Shift-click, drag or Pick an item, or type its name or item ID. Not in your bags or the bank? Shift-click a link in chat or at the Auction House, or type the item ID (e.g. from Wowhead).")
             end
         end
 

@@ -166,3 +166,17 @@ VM.UI:ShowNewNeed(e1); M.advance(1)
 check("edit window prefilled", _G["VaultManagerNewNeed"].editId == e1.id and _G["VaultManagerNewNeed"].qtyBox:GetText() == "25")
 VM.UI:SelectTab(7); M.advance(1)
 M.dumpErrors("edit")
+
+-- 13) Items that are neither in the bags nor the bank: found from the Ledger and remembered names
+VM.db.ledger.ARC = { id = "ARC", type = "OUT", player = "Mango Tidecaller", itemID = 12363, itemName = "Arcane Crystal", itemLink = "item:12363", count = 1, timestamp = time(), updatedAt = time(), source = "BANK_LOG" }
+local arc = Needs:GetPickableItems("arcane")
+check("item from the Ledger can be picked by name", #arc == 1 and arc[1].id == 12363)
+VM.db.ledger.ARC = nil
+M.items[12811] = { name = "Righteous Orb", link = "|cff1eff00|Hitem:12811::::::::60:::::|h[Righteous Orb]|h|r" }
+Needs:GetItemName(12811)
+M.items[12811] = nil
+local orb = Needs:GetPickableItems("righteous")
+check("an item looked up once is remembered by name", #orb == 1 and orb[1].id == 12811)
+local n3, e3 = Needs:CreateNeed({ itemID = 12363, qty = 10 })
+check("need can be created for an item nobody has", n3 ~= nil and e3 == nil)
+M.dumpErrors("unknown items")

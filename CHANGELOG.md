@@ -13,7 +13,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - Needs can be a donation (full value credited), a percentage of the AH price or a fixed price per item. A paid need pays the member that part in gold; the rest counts as their donation in the Ledger and Ranking.
 - Officers approve paid offers (locking the AH price) and pay out through the usual Requests workflow (Withdraw, then Mail or Trade).
 - Officers can edit a need (amount, payment, priority, expiry, note). A stock level that is met stays in the list and opens again when the Guild Bank runs low; filled fixed amounts move to Finished.
-- Items can be chosen by shift-click, by dragging them onto the item box, from a scrollable list of your bags, bank and the Guild Bank, or by typing a name and clicking a suggestion.
+- Items can be chosen by shift-click (also from chat links or the Auction House), by dragging them onto the item box, from a scrollable list, by typing a name and clicking a suggestion, or by item ID. The list also offers items that are not in your bags or the bank, such as items from the Ledger and requests, and items looked up before.
 - Chat notices when officers add a need and at login when you carry something the guild needs, plus a line in item tooltips. The notices can be turned off in Settings.
 
 ### Changed

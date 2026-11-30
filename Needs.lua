@@ -294,12 +294,23 @@ function Needs:RequestItem(itemID)
     if pollFrame then pollFrame:Show() end
 end
 
+-- Names of items seen once (typed IDs, shift-clicks, Ledger, requests) are remembered, so they can be
+-- found by name later even when they are not in the bags or the Guild Bank
+local function RememberName(itemID, name)
+    if not VM.db or not itemID or not name or name == "" or name:find("^Item %d+$") then return end
+    VM.db.knownItems = VM.db.knownItems or {}
+    VM.db.knownItems[itemID] = name
+end
+Needs.RememberName = function(_, itemID, name) RememberName(tonumber(itemID), name) end
+
 function Needs:GetItemName(itemID)
     itemID = tonumber(itemID)
     if not itemID then return nil end
     local name = ApiItemInfo(itemID)
-    if name then return name end
-    if tipNames[itemID] then return tipNames[itemID] end
+    if name then RememberName(itemID, name) return name end
+    if tipNames[itemID] then RememberName(itemID, tipNames[itemID]) return tipNames[itemID] end
+    local known = VM.db and VM.db.knownItems and VM.db.knownItems[itemID]
+    if known then return known end
     -- A vault item already carries its name
     local inv = VM.db and VM.db.inventory
     for _, t in pairs((inv and inv.tabs) or {}) do
@@ -352,6 +363,18 @@ function Needs:GetPickableItems(filter)
         for _, it in pairs((type(t) == "table" and t.items) or {}) do
             if type(it) == "table" then Add(it.itemID, it.name, 0) end
         end
+    end
+    -- Items that are not here now: remembered names, Ledger history, requests and other needs
+    for id, name in pairs((VM.db and VM.db.knownItems) or {}) do Add(id, name, 0) end
+    local function Named(n, id) return type(n) == "string" and n ~= "" and not n:find("^Item %d+$") and n ~= "Gold Request" and tonumber(id) and tonumber(id) > 0 end
+    for _, tx in pairs((VM.db and VM.db.ledger) or {}) do
+        if Named(tx.itemName, tx.itemID) and tx.itemLink ~= "GOLD" then Add(tx.itemID, tx.itemName, 0) end
+    end
+    for _, r in pairs((VM.db and VM.db.requests) or {}) do
+        if not r.isGoldRequest and Named(r.itemName, r.itemID) then Add(r.itemID, r.itemName, 0) end
+    end
+    for _, n in pairs((db and db.needs) or {}) do
+        if Named(n.itemName, n.itemID) then Add(n.itemID, n.itemName, 0) end
     end
     table.sort(list, function(a, b) return a.name < b.name end)
     return list
