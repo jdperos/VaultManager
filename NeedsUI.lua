@@ -293,7 +293,9 @@ function UI:RefreshNeeds()
         elseif state == "EXPIRED" then stateTag = " |cff999999[EXPIRED]|r"
         elseif state == "CLOSED" then stateTag = " |cff999999[CLOSED]|r" end
         local pay = Needs:DescribePay(need)
-        row.info:SetText(string.format("%s  —  %s  —  |cff26a6f2%s|r%s", Needs:GetItemLabel(need), amountTxt, pay, stateTag))
+        local icon = Needs:GetItemIcon(need.itemID)
+        local iconTxt = icon and ("|T" .. tostring(icon) .. ":14:14|t ") or ""
+        row.info:SetText(string.format("%s%s  —  %s  —  |cff26a6f2%s|r%s", iconTxt, Needs:GetItemLabel(need), amountTxt, pay, stateTag))
 
         local metaBits = {}
         if have > 0 then
@@ -443,9 +445,13 @@ function UI:ShowNewNeed()
         f.itemBox:SetPoint("TOPLEFT", 110, y)
         f.itemBox:SetScript("OnTextChanged", function() f:UpdatePreview() end)
         y = y - 26
+        f.itemIcon = f:CreateTexture(nil, "OVERLAY")
+        f.itemIcon:SetSize(16, 16)
+        f.itemIcon:SetPoint("TOPLEFT", 110, y + 1)
+        f.itemIcon:Hide()
         f.itemHint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        f.itemHint:SetPoint("TOPLEFT", 110, y)
-        f.itemHint:SetWidth(270)
+        f.itemHint:SetPoint("TOPLEFT", 130, y)
+        f.itemHint:SetWidth(250)
         f.itemHint:SetJustifyH("LEFT")
         y = y - 20
 
@@ -520,21 +526,49 @@ function UI:ShowNewNeed()
             end
             local id = ItemIDFromText(self.itemBox:GetText())
             if id then
-                local name = GetItemInfo and GetItemInfo(id)
+                local name = Needs:GetItemName(id)
                 local inBank = Needs:GetBankCount(id)
-                self.itemHint:SetText(string.format("|cff44dd77%s|r - %d in the Guild Bank now", name or ("Item " .. id), inBank))
+                local icon = Needs:GetItemIcon(id)
+                self.itemIcon:SetTexture(icon)
+                if icon then self.itemIcon:Show() else self.itemIcon:Hide() end
+                if name then
+                    self.itemHint:SetText(string.format("|cff44dd77%s|r - %d in the Guild Bank now", name, inBank))
+                else
+                    self.itemHint:SetText(string.format("|cffffcc33Loading item %d...|r (if it stays like this, check the item ID)", id))
+                end
             else
-                self.itemHint:SetText("Shift-click an item, or type its name or item ID.")
+                self.itemIcon:Hide()
+                self.itemHint:SetText("Shift-click or drag an item here, or type its name or item ID.")
             end
         end
 
-        -- Shift-click an item while the item box has focus
-        if hooksecurefunc and ChatEdit_InsertLink then
-            hooksecurefunc("ChatEdit_InsertLink", function(link)
-                if newNeedFrame and newNeedFrame:IsShown() and newNeedFrame.itemBox:HasFocus() and type(link) == "string" and link:find("item:") then
-                    newNeedFrame.itemBox:SetText(link)
+        -- Drop an item from the bags onto the box
+        local function TakeCursorItem()
+            local kind, cursorID, cursorLink = GetCursorInfo and GetCursorInfo()
+            if kind == "item" then
+                f.itemBox:SetText(cursorLink or tostring(cursorID))
+                ClearCursor()
+                f:UpdatePreview()
+                return true
+            end
+        end
+        f.itemBox:SetScript("OnReceiveDrag", TakeCursorItem)
+        f.itemBox:HookScript("OnMouseDown", TakeCursorItem)
+
+        -- Shift-click an item while this window is open (and no chat line is being typed): the item goes
+        -- into the box and the bag does not open its stack-split dialog
+        if ChatEdit_InsertLink and not UI.needsLinkHooked then
+            UI.needsLinkHooked = true
+            local orig = ChatEdit_InsertLink
+            ChatEdit_InsertLink = function(text, ...)
+                local chatOpen = ChatEdit_GetActiveWindow and ChatEdit_GetActiveWindow()
+                if newNeedFrame and newNeedFrame:IsShown() and not chatOpen and type(text) == "string" and text:find("item:") then
+                    newNeedFrame.itemBox:SetText(text)
+                    newNeedFrame:UpdatePreview()
+                    return true
                 end
-            end)
+                return orig(text, ...)
+            end
         end
     end
     local f = newNeedFrame

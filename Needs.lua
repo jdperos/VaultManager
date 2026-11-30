@@ -220,10 +220,63 @@ function Needs:DescribePay(need)
     return "donation"
 end
 
+-- Item data is loaded from the server on first use: ask for it and refresh when it arrives
+local requestedItems = {}
+function Needs:RequestItem(itemID)
+    itemID = tonumber(itemID)
+    if not itemID or requestedItems[itemID] then return end
+    requestedItems[itemID] = true
+    if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, itemID) end
+end
+
+function Needs:GetItemName(itemID)
+    local name = GetItemInfo and GetItemInfo(itemID)
+    if not name then self:RequestItem(itemID) end
+    return name
+end
+
+function Needs:GetItemIcon(itemID)
+    if GetItemInfoInstant then
+        local _, _, _, _, icon = GetItemInfoInstant(itemID)
+        if icon then return icon end
+    end
+    if GetItemIcon then return GetItemIcon(itemID) end
+    return nil
+end
+
+local function IsPlaceholderName(n, itemID)
+    return not n or n == "" or n == ("Item " .. tostring(itemID))
+end
+
 function Needs:GetItemLabel(need)
     local name, link = nil, nil
     if GetItemInfo then name, link = GetItemInfo(need.itemID) end
-    return link or name or need.itemName or ("Item " .. tostring(need.itemID))
+    if not name then self:RequestItem(need.itemID) end
+    if link then return link end
+    if name then return name end
+    if not IsPlaceholderName(need.itemName, need.itemID) then return need.itemName end
+    return "|cff999999Item " .. tostring(need.itemID) .. " (loading)|r"
+end
+
+-- Item data arrived: fill in names of needs that were created before it was known
+function Needs:OnItemInfo(itemID)
+    itemID = tonumber(itemID)
+    if not itemID then return end
+    requestedItems[itemID] = nil
+    local db = DB()
+    local touched = false
+    for _, n in pairs((db and db.needs) or {}) do
+        if n.itemID == itemID then
+            touched = true
+            if IsPlaceholderName(n.itemName, itemID) then
+                local name = GetItemInfo and GetItemInfo(itemID)
+                if name then n.itemName = name end
+            end
+        end
+    end
+    local f = _G["VaultManagerNewNeed"]
+    if f and f:IsShown() and f.UpdatePreview then f:UpdatePreview() end
+    if touched then self:Refresh() end
 end
 
 function Needs:GetSortedNeeds(includeClosed)
@@ -819,9 +872,12 @@ function Needs:Init()
     SafeRegister("BANKFRAME_OPENED")
     SafeRegister("BANKFRAME_CLOSED")
     SafeRegister("PLAYERBANKSLOTS_CHANGED")
+    SafeRegister("GET_ITEM_INFO_RECEIVED")
     local bagPending = false
-    f:SetScript("OnEvent", function(_, event)
-        if event == "BANKFRAME_OPENED" then
+    f:SetScript("OnEvent", function(_, event, arg1)
+        if event == "GET_ITEM_INFO_RECEIVED" then
+            Needs:OnItemInfo(arg1)
+        elseif event == "BANKFRAME_OPENED" then
             Needs.bankOpen = true
             Needs:ScanOwnInventory(true)
         elseif event == "BANKFRAME_CLOSED" then

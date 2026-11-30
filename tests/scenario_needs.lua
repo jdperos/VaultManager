@@ -121,3 +121,17 @@ VM.UI:ShowNewNeed(); M.advance(1)
 VM.UI:CycleTab(1); M.advance(1)
 check("tab cycling follows the nav order (Guild Needs -> Ledger)", true)
 M.dumpErrors("final")
+
+-- 10) Item input: shift-click goes into the New Need box (no stack split), uncached item names load later
+M.playerRank = 1; M.playerName = "Thallock"
+VM.UI:ShowNewNeed(); M.advance(1)
+local f = _G["VaultManagerNewNeed"]
+local handled = ChatEdit_InsertLink(M.items[14047].link)
+check("shift-click fills the item box and is consumed", handled == true and f.itemBox:GetText():find("item:14047") ~= nil)
+M.items[4625] = nil
+local n2 = Needs:CreateNeed({ itemID = 4625, qty = 25 })
+check("uncached item shows as loading", Needs:GetItemLabel(n2):find("loading") ~= nil)
+M.items[4625] = { name = "Firebloom", link = "|cffffffff|Hitem:4625::::::::60:::::|h[Firebloom]|h|r" }
+M.fire("GET_ITEM_INFO_RECEIVED", 4625, true)
+check("name filled in when the item data arrives", n2.itemName == "Firebloom" and Needs:GetItemLabel(n2):find("Firebloom") ~= nil)
+M.dumpErrors("item input")
