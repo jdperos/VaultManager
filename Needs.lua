@@ -186,7 +186,10 @@ end
 function Needs:GetState(need)
     if need.status ~= "OPEN" then return "CLOSED" end
     if self:IsExpired(need) then return "EXPIRED" end
-    if self:GetRemaining(need) <= 0 then return "FILLED" end
+    if self:GetRemaining(need) <= 0 then
+        -- A stock level that is met stays listed: it opens again when the bank runs low
+        return need.mode == "STOCK" and "STOCKED" or "FILLED"
+    end
     return "OPEN"
 end
 
@@ -386,12 +389,13 @@ function Needs:OnItemInfo(itemID)
     if touched then self:Refresh() end
 end
 
-function Needs:GetSortedNeeds(includeClosed)
+function Needs:GetSortedNeeds(includeClosed, includeStocked)
     local db = DB()
     local list = {}
     if not db then return list end
     for _, n in pairs(db.needs) do
-        if n.status ~= "DELETED" and (includeClosed or self:GetState(n) == "OPEN") then
+        local st = n.status ~= "DELETED" and self:GetState(n)
+        if st and (includeClosed or st == "OPEN" or (includeStocked and st == "STOCKED")) then
             table.insert(list, n)
         end
     end
@@ -471,6 +475,46 @@ Needs.GetMaxTimestamp = MaxTs
 --------------------------------------------------------------------------------
 -- Officer actions on needs
 --------------------------------------------------------------------------------
+-- Another open need for the same item (shown as a hint when adding one)
+function Needs:GetOtherOpenNeed(itemID, exceptId)
+    for _, n in pairs((DB() or {}).needs or {}) do
+        if n.itemID == tonumber(itemID) and n.id ~= exceptId and n.status == "OPEN" and self:GetState(n) == "OPEN" then return n end
+    end
+    return nil
+end
+
+-- Officer: change an existing need (amount, payment, category, priority, expiry, note; the item only
+-- while nobody has offered anything for it)
+function Needs:EditNeed(needId, spec)
+    if not VM:IsOfficer() then return nil, "Only officers can change guild needs." end
+    local db = DB()
+    local need = db and db.needs[needId]
+    if not need then return nil, "This need no longer exists." end
+    local qty = math.floor(tonumber(spec.qty) or 0)
+    if qty <= 0 then return nil, "Enter how many the guild needs." end
+    local payMode = spec.payMode or "DONATION"
+    local payValue = math.floor(tonumber(spec.payValue) or 0)
+    if payMode == "PERCENT" then payValue = math.max(1, math.min(100, payValue)) end
+    if payMode == "FIXED" and payValue <= 0 then return nil, "Enter the price per item." end
+    if payMode == "DONATION" then payValue = 0 end
+    local changes = {
+        mode = (spec.mode == "STOCK") and "STOCK" or "COUNT",
+        qty = qty, payMode = payMode, payValue = payValue,
+        category = (spec.category == "RAID") and "RAID" or "MEMBER",
+        priority = math.max(1, math.min(3, tonumber(spec.priority) or 2)),
+        expiresAt = tonumber(spec.expiresAt) or 0,
+        note = tostring(spec.note or ""):sub(1, 60),
+    }
+    local newItem = tonumber(spec.itemID)
+    if newItem and newItem > 0 and newItem ~= need.itemID then
+        if #self:GetOffersFor(needId) > 0 then return nil, "The item cannot change after members offered it. Create a new need instead." end
+        changes.itemID = newItem
+        changes.itemName = self:GetItemName(newItem) or ("Item " .. newItem)
+    end
+    self:UpdateNeed(needId, changes)
+    return need
+end
+
 function Needs:CreateNeed(spec)
     if not VM:IsOfficer() then return nil, "Only officers can add guild needs." end
     local db = DB()

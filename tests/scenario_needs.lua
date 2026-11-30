@@ -150,3 +150,19 @@ M.cursor = { id = 14047, count = 5 }
 if drop then drop(f.itemBox) end
 check("drop takes the cursor item", f.itemBox:GetText():find("14047") ~= nil)
 M.dumpErrors("pick")
+
+-- 12) Edit a need, stock level met stays listed, duplicate hint
+local e1 = Needs:CreateNeed({ itemID = 14047, qty = 10 })
+Needs:EditNeed(e1.id, { qty = 25, payMode = "PERCENT", payValue = 40, mode = "COUNT", priority = 1 })
+check("edit changes amount and payment", e1.qty == 25 and e1.payMode == "PERCENT" and e1.payValue == 40 and e1.priority == 1)
+check("other open need for the same item is found", Needs:GetOtherOpenNeed(14047, e1.id) ~= nil)
+VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
+local st = Needs:CreateNeed({ itemID = 14047, qty = 1, mode = "STOCK" })
+check("met stock level is STOCKED, not finished", Needs:GetState(st) == "STOCKED")
+local listed = false for _, n in ipairs(Needs:GetSortedNeeds(false, true)) do if n.id == st.id then listed = true end end
+local helpable = false for _, h in ipairs(Needs:GetHelpable()) do if h.need.id == st.id then helpable = true end end
+check("stocked need stays in the main list but is not asked for", listed and not helpable)
+VM.UI:ShowNewNeed(e1); M.advance(1)
+check("edit window prefilled", _G["VaultManagerNewNeed"].editId == e1.id and _G["VaultManagerNewNeed"].qtyBox:GetText() == "25")
+VM.UI:SelectTab(7); M.advance(1)
+M.dumpErrors("edit")

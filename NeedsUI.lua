@@ -110,14 +110,14 @@ local function CreateNeedRow(content)
     W.ApplyModernBackdrop(row, THEME.rowOdd, { 0, 0, 0, 0 })
     row.info = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     row.info:SetPoint("TOPLEFT", 10, -6)
-    row.info:SetWidth(500)
+    row.info:SetWidth(470)
     row.info:SetJustifyH("LEFT")
     row.meta = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     row.meta:SetPoint("TOPLEFT", 10, -24)
-    row.meta:SetWidth(500)
+    row.meta:SetWidth(470)
     row.meta:SetJustifyH("LEFT")
     row.btns = {}
-    for i = 1, 3 do
+    for i = 1, 4 do
         local b = W.CreateModernButton(row, 64, 22, "", THEME.accent)
         b:Hide()
         b:HookScript("OnEnter", function(selfBtn)
@@ -147,7 +147,7 @@ end
 
 local function SetButtons(row, defs)
     local x = -8
-    for i = 1, 3 do
+    for i = 1, 4 do
         local b = row.btns[i]
         local d = defs[i]
         b:ClearAllPoints()
@@ -237,13 +237,17 @@ function UI:RefreshNeeds()
     needsPanel.closedBtn:SetText(needsPanel.showClosed and "Hide finished" or "Show finished")
     if isOfficer then Needs:MatchDeposits(); Needs:ReconcilePayouts() end
 
-    local list = Needs:GetSortedNeeds(needsPanel.showClosed)
-    -- Needs I can help with first
-    local haveCache = {}
-    for _, n in ipairs(list) do haveCache[n.id] = { Needs:GetOwnCount(n.itemID) } end
+    local list = Needs:GetSortedNeeds(needsPanel.showClosed, true)
+    -- Groups: open needs (ones I can help with first), stock levels that are met, finished
+    local GROUP = { OPEN = 1, STOCKED = 2 }
+    local haveCache, groupOf = {}, {}
+    for _, n in ipairs(list) do
+        haveCache[n.id] = { Needs:GetOwnCount(n.itemID) }
+        groupOf[n.id] = GROUP[Needs:GetState(n)] or 3
+    end
     table.sort(list, function(a, b)
-        local sa, sb = Needs:GetState(a) == "OPEN", Needs:GetState(b) == "OPEN"
-        if sa ~= sb then return sa end
+        local ga, gb = groupOf[a.id], groupOf[b.id]
+        if ga ~= gb then return ga < gb end
         local ha, hb = (haveCache[a.id][1] or 0) > 0, (haveCache[b.id][1] or 0) > 0
         if ha ~= hb then return ha end
         local pa, pb = tonumber(a.priority) or 2, tonumber(b.priority) or 2
@@ -281,21 +285,40 @@ function UI:RefreshNeeds()
         return row
     end
 
+    local GROUP_TITLE = {
+        [1] = "|cffffd700Open needs|r",
+        [2] = "|cff44dd77Stock levels met|r  |cff999999- these open again when the Guild Bank runs low|r",
+        [3] = "|cff999999Finished|r  |cff777777- filled, expired or closed|r",
+    }
+    local lastGroup
     for i, need in ipairs(list) do
         local state = Needs:GetState(need)
+        if groupOf[need.id] ~= lastGroup and (groupOf[need.id] > 1 or #list > 0) then
+            lastGroup = groupOf[need.id]
+            local hrow = AddRow(20, THEME.headerBg)
+            hrow.itemID = nil
+            hrow.info:SetText("")
+            hrow.meta:ClearAllPoints()
+            hrow.meta:SetPoint("LEFT", 10, 0)
+            hrow.meta:SetText(GROUP_TITLE[lastGroup])
+            SetButtons(hrow, {})
+        end
         local have, parts = haveCache[need.id][1] or 0, haveCache[need.id][2] or {}
         local remaining = Needs:GetRemaining(need)
         local row = AddRow(44, (i % 2 == 0) and THEME.rowEven or THEME.rowOdd)
         row.itemID = need.itemID
 
         local amountTxt
-        if need.mode == "STOCK" then
+        if need.mode == "STOCK" and remaining <= 0 then
+            amountTxt = string.format("keep %d in the bank (has %d)", need.qty, Needs:GetBankCount(need.itemID))
+        elseif need.mode == "STOCK" then
             amountTxt = string.format("keep %d in the bank (has %d, |cffffd700%d short|r)", need.qty, Needs:GetBankCount(need.itemID), remaining)
         else
             amountTxt = string.format("%d wanted (|cffffd700%d left|r)", need.qty, remaining)
         end
         local stateTag = ""
         if state == "FILLED" then stateTag = " |cff44dd77[FILLED]|r"
+        elseif state == "STOCKED" then stateTag = " |cff44dd77[IN STOCK]|r"
         elseif state == "EXPIRED" then stateTag = " |cff999999[EXPIRED]|r"
         elseif state == "CLOSED" then stateTag = " |cff999999[CLOSED]|r" end
         local pay = Needs:DescribePay(need)
@@ -324,6 +347,8 @@ function UI:RefreshNeeds()
                     local dlg = StaticPopup_Show and StaticPopup_Show("VAULTMANAGER_NEED_DELETE", need.itemName or "this item")
                     if dlg then dlg.data = { needId = need.id } else Needs:DeleteNeed(need.id) end
                 end })
+            table.insert(defs, { label = "Edit", width = 44, color = THEME.accent, tip = "Change the amount, payment, priority, expiry or note.",
+                action = function() UI:ShowNewNeed(need) end })
             if need.status == "OPEN" then
                 table.insert(defs, { label = "Close", width = 52, color = THEME.border, tip = "Stop asking for this item (it stays in the list as closed).",
                     action = function() Needs:CloseNeed(need.id) end })
@@ -412,7 +437,71 @@ local function Label(options, key)
     return options[1].label
 end
 
-function UI:ShowNewNeed()
+-- Scrollable, alphabetical item list under the item box (Pick button, or suggestions while typing)
+local pickerFrame
+local function HidePicker() if pickerFrame then pickerFrame:Hide() end end
+
+local function ShowPicker(f, filter)
+    if not pickerFrame then
+        local p = CreateFrame("Frame", "VaultManagerNeedPicker", f, "BackdropTemplate")
+        pickerFrame = p
+        p:SetSize(270, 220)
+        p:SetFrameStrata("FULLSCREEN_DIALOG")
+        p:SetFrameLevel((f:GetFrameLevel() or 200) + 30)
+        p:SetClampedToScreen(true)
+        W.ApplyModernBackdrop(p, { 0.05, 0.06, 0.08, 0.98 }, THEME.accent)
+        p:SetPoint("TOPLEFT", f.itemBox, "BOTTOMLEFT", 0, -2)
+        local sf = CreateFrame("ScrollFrame", nil, p, "UIPanelScrollFrameTemplate")
+        sf:SetPoint("TOPLEFT", 4, -4)
+        sf:SetPoint("BOTTOMRIGHT", -24, 4)
+        local content = CreateFrame("Frame", nil, sf)
+        content:SetSize(238, 1)
+        sf:SetScrollChild(content)
+        p.content, p.buttons = content, {}
+        p:Hide()
+    end
+    local p = pickerFrame
+    local items = Needs:GetPickableItems(filter)
+    for _, b in ipairs(p.buttons) do b:Hide() end
+    if #items == 0 then p:Hide() return 0 end
+    for i, e in ipairs(items) do
+        local b = p.buttons[i]
+        if not b then
+            b = CreateFrame("Button", nil, p.content, "BackdropTemplate")
+            b:SetSize(238, 20)
+            W.ApplyModernBackdrop(b, THEME.rowOdd, { 0, 0, 0, 0 })
+            b.icon = b:CreateTexture(nil, "OVERLAY")
+            b.icon:SetSize(16, 16)
+            b.icon:SetPoint("LEFT", 3, 0)
+            b.label = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            b.label:SetPoint("LEFT", 23, 0)
+            b.label:SetPoint("RIGHT", -4, 0)
+            b.label:SetJustifyH("LEFT")
+            b:SetScript("OnEnter", function(selfBtn) selfBtn:SetBackdropColor(THEME.rowHover[1], THEME.rowHover[2], THEME.rowHover[3], 1) end)
+            b:SetScript("OnLeave", function(selfBtn) selfBtn:SetBackdropColor(THEME.rowOdd[1], THEME.rowOdd[2], THEME.rowOdd[3], THEME.rowOdd[4]) end)
+            b:SetScript("OnClick", function(selfBtn)
+                HidePicker()
+                f.itemBox:SetText(tostring(selfBtn.itemID))
+                f.itemBox:ClearFocus()
+                f:UpdatePreview()
+            end)
+            p.buttons[i] = b
+        end
+        b:ClearAllPoints()
+        b:SetPoint("TOPLEFT", 0, -(i - 1) * 21)
+        b.itemID = e.id
+        local icon = Needs:GetItemIcon(e.id)
+        b.icon:SetTexture(icon)
+        b.label:SetText(e.have > 0 and string.format("%s |cff44dd77(you have %d)|r", e.name, e.have) or e.name)
+        b:Show()
+    end
+    p.content:SetHeight(#items * 21)
+    p:SetHeight(math.min(220, #items * 21 + 8))
+    p:Show()
+    return #items
+end
+
+function UI:ShowNewNeed(editNeed)
     if not VM:IsOfficer() then return end
     W, THEME = UI.W, UI.W.THEME
     if not newNeedFrame then
@@ -431,9 +520,9 @@ function UI:ShowNewNeed()
         W.ApplyModernBackdrop(f, THEME.bg, THEME.accent)
         table.insert(UISpecialFrames, "VaultManagerNewNeed")
 
-        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        title:SetPoint("TOPLEFT", 14, -12)
-        title:SetText("|cffffd700New Guild Need|r")
+        f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        f.title:SetPoint("TOPLEFT", 14, -12)
+        f:HookScript("OnHide", HidePicker)
         local closeBtn = W.CreateModernButton(f, 22, 22, "X", THEME.red)
         closeBtn:SetPoint("TOPRIGHT", -10, -10)
         closeBtn:SetScript("OnClick", function() f:Hide() end)
@@ -449,26 +538,26 @@ function UI:ShowNewNeed()
         Lbl("Item:")
         f.itemBox = W.CreateModernEditBox(f, 206, 24, false)
         f.itemBox:SetPoint("TOPLEFT", 110, y)
-        f.itemBox:SetScript("OnTextChanged", function() f:UpdatePreview() end)
+        f.itemBox:SetScript("OnTextChanged", function(_, userInput)
+            f:UpdatePreview()
+            -- Typing a name shows the matching items to click on
+            local txt = strtrim(f.itemBox:GetText() or "")
+            if userInput and #txt >= 2 and not tonumber(txt) and not txt:find("item:") then
+                ShowPicker(f, txt)
+            elseif userInput then
+                HidePicker()
+            end
+        end)
         f.pickBtn = W.CreateModernButton(f, 60, 24, "Pick", THEME.accent)
         f.pickBtn:SetPoint("LEFT", f.itemBox, "RIGHT", 4, 0)
         W.AttachHelp(f.pickBtn, "Choose from the items in your bags and bank and in the Guild Bank. Type part of a name first to narrow the list.")
-        f.pickBtn:SetScript("OnClick", function(selfBtn)
-            local items = Needs:GetPickableItems(f.itemBox:GetText())
-            local opts = {}
-            for i, e in ipairs(items) do
-                if i > 18 then break end
-                table.insert(opts, { key = e.id, label = e.have > 0 and string.format("%s (%d)", e.name, e.have) or e.name })
-            end
-            if #opts == 0 then
+        f.pickBtn:SetScript("OnClick", function()
+            if pickerFrame and pickerFrame:IsShown() then HidePicker() return end
+            local txt = strtrim(f.itemBox:GetText() or "")
+            local filter = (txt ~= "" and not tonumber(txt) and not txt:find("item:")) and txt or nil
+            if ShowPicker(f, filter) == 0 then
                 VM:Print("No matching items in your bags, bank or the Guild Bank. Open your bank once so Vault Manager can see it.")
-                return
             end
-            UI:OpenChoiceMenu(selfBtn, opts, nil, function(id)
-                f.itemBox:SetText(tostring(id))
-                f.itemBox:ClearFocus()
-                f:UpdatePreview()
-            end)
         end)
         y = y - 26
         f.itemIcon = f:CreateTexture(nil, "OVERLAY")
@@ -486,7 +575,7 @@ function UI:ShowNewNeed()
             local dd = W.CreateModernDropdown(f, width, 24)
             dd:SetPoint("TOPLEFT", 110, y)
             dd:SetScript("OnClick", function(selfBtn)
-                UI:OpenChoiceMenu(selfBtn, options, f.values[field], function(key)
+                UI:OpenChoiceMenu(selfBtn, selfBtn.options or options, f.values[field], function(key)
                     f.values[field] = key
                     f:UpdatePreview()
                 end)
@@ -514,6 +603,7 @@ function UI:ShowNewNeed()
         y = y - 34
 
         local create = W.CreateModernButton(f, 120, 26, "Create Need", THEME.green)
+        f.createBtn = create
         create:SetPoint("BOTTOMRIGHT", -14, 14)
         create:SetScript("OnClick", function()
             local itemID = ItemIDFromText(f.itemBox:GetText())
@@ -526,15 +616,19 @@ function UI:ShowNewNeed()
                 payValue = math.floor((tonumber(txt) or 0) * 10000 + 0.5)
             end
             local days = tonumber(v.expires) or 0
-            local need, err = Needs:CreateNeed({
+            local expiresAt = days > 0 and (time() + days * 86400) or 0
+            if days < 0 then expiresAt = f.keepExpiresAt or 0 end
+            local spec = {
                 itemID = itemID, qty = tonumber(f.qtyBox:GetText()), mode = v.mode,
                 payMode = v.payMode, payValue = payValue, category = v.category, priority = v.priority,
-                expiresAt = days > 0 and (time() + days * 86400) or 0, note = f.noteBox:GetText(),
-            })
+                expiresAt = expiresAt, note = f.noteBox:GetText(),
+            }
+            local need, err
+            if f.editId then need, err = Needs:EditNeed(f.editId, spec) else need, err = Needs:CreateNeed(spec) end
             if err then
                 VM:Print("|cffff4444" .. err .. "|r")
             elseif need then
-                VM:Print(string.format("Guild need added: %s.", Needs:GetItemLabel(need)))
+                VM:Print(string.format(f.editId and "Guild need changed: %s." or "Guild need added: %s.", Needs:GetItemLabel(need)))
                 f:Hide()
             end
         end)
@@ -557,8 +651,10 @@ function UI:ShowNewNeed()
                 local icon = Needs:GetItemIcon(id)
                 self.itemIcon:SetTexture(icon)
                 if icon then self.itemIcon:Show() else self.itemIcon:Hide() end
+                local other = Needs:GetOtherOpenNeed(id, self.editId)
+                local otherTxt = other and string.format("  |cffffaa00(also in another open need: %d)|r", tonumber(other.qty) or 0) or ""
                 if name then
-                    self.itemHint:SetText(string.format("|cff44dd77%s|r - %d in the Guild Bank now", name, inBank))
+                    self.itemHint:SetText(string.format("|cff44dd77%s|r - %d in the Guild Bank now%s", name, inBank, otherTxt))
                 else
                     self.itemHint:SetText(string.format("|cffffcc33Loading item %d...|r (if it stays like this, check the item ID)", id))
                 end
@@ -622,12 +718,43 @@ function UI:ShowNewNeed()
         end
     end
     local f = newNeedFrame
-    f.values = { mode = "COUNT", payMode = "DONATION", category = "MEMBER", priority = 2, expires = 0 }
-    f.itemBox:SetText("")
-    f.qtyBox:SetText("")
-    f.payBox:SetText("50")
-    f.noteBox:SetText("")
+    HidePicker()
+    f.editId = editNeed and editNeed.id or nil
+    f.keepExpiresAt = nil
+    f.expDD.options = EXP_OPTIONS
+    if editNeed then
+        f.title:SetText("|cffffd700Edit Guild Need|r")
+        f.createBtn:SetText("Save Changes")
+        f.values = { mode = editNeed.mode or "COUNT", payMode = editNeed.payMode or "DONATION", category = editNeed.category or "MEMBER",
+            priority = tonumber(editNeed.priority) or 2, expires = 0 }
+        local exp = tonumber(editNeed.expiresAt) or 0
+        if exp > 0 then
+            f.keepExpiresAt = exp
+            local opts = { { key = -1, label = "Keep (" .. date("%d %b", exp) .. ")" } }
+            for _, o in ipairs(EXP_OPTIONS) do table.insert(opts, o) end
+            f.expDD.options = opts
+            f.values.expires = -1
+        end
+        f.itemBox:SetText(tostring(editNeed.itemID))
+        f.qtyBox:SetText(tostring(editNeed.qty or ""))
+        if editNeed.payMode == "FIXED" then
+            f.payBox:SetText(tostring((tonumber(editNeed.payValue) or 0) / 10000))
+        elseif editNeed.payMode == "PERCENT" then
+            f.payBox:SetText(tostring(editNeed.payValue or 50))
+        else
+            f.payBox:SetText("50")
+        end
+        f.noteBox:SetText(editNeed.note or "")
+    else
+        f.title:SetText("|cffffd700New Guild Need|r")
+        f.createBtn:SetText("Create Need")
+        f.values = { mode = "COUNT", payMode = "DONATION", category = "MEMBER", priority = 2, expires = 0 }
+        f.itemBox:SetText("")
+        f.qtyBox:SetText("")
+        f.payBox:SetText("50")
+        f.noteBox:SetText("")
+    end
     f:UpdatePreview()
     f:Show()
-    f.itemBox:SetFocus()
+    if not editNeed then f.itemBox:SetFocus() end
 end
