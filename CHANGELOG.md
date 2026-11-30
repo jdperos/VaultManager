@@ -4,7 +4,7 @@
 
 All notable changes to **Vault Manager** will be documented in this file.
 
-## [1.5.3] - Unreleased
+## [1.5.3] - 2026-11-30
 
 ### Changed
 - *Members & Versions* shows your data epoch and the epoch of members who missed a reset.
