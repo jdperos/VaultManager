@@ -220,28 +220,138 @@ function Needs:DescribePay(need)
     return "donation"
 end
 
--- Item data is loaded from the server on first use: ask for it and refresh when it arrives
-local requestedItems = {}
+-- Item data is loaded from the server on first use. Newer clients keep the item functions under
+-- C_Item; a hidden tooltip query also makes the server send the item, and its first line is used as
+-- the name when the item cache stays empty. Pending items are checked twice a second for 15 seconds.
+local function ApiItemInfo(itemID)
+    local fn = GetItemInfo or (C_Item and C_Item.GetItemInfo)
+    if not fn then return nil end
+    local ok, name, link, _, _, _, _, _, _, _, icon = pcall(fn, itemID)
+    if ok then return name, link, icon end
+    return nil
+end
+
+local tipNames = {}
+local scanTip
+local function TooltipQuery(itemID)
+    if not CreateFrame then return end
+    if not scanTip then
+        scanTip = CreateFrame("GameTooltip", "VaultManagerItemScanTip", nil, "GameTooltipTemplate")
+    end
+    pcall(function()
+        scanTip:SetOwner(WorldFrame or UIParent, "ANCHOR_NONE")
+        scanTip:ClearLines()
+        scanTip:SetHyperlink("item:" .. itemID)
+    end)
+end
+
+local function TooltipName()
+    local line = _G["VaultManagerItemScanTipTextLeft1"]
+    local text = line and line.GetText and line:GetText()
+    if type(text) ~= "string" or text == "" then return nil end
+    if RETRIEVING_ITEM_INFO and text == RETRIEVING_ITEM_INFO then return nil end
+    if text:find("Retrieving") then return nil end
+    return text
+end
+
+local requestedItems = {}   -- itemID -> give up at (GetTime)
+local pollFrame
+local function PollItems()
+    local nowGT = (GetTime and GetTime()) or 0
+    for id, untilAt in pairs(requestedItems) do
+        local name = ApiItemInfo(id)
+        if not name then
+            TooltipQuery(id)
+            local t = TooltipName()
+            if t then tipNames[id] = t; name = t end
+        end
+        if name then
+            Needs:OnItemInfo(id)
+        elseif nowGT > untilAt then
+            requestedItems[id] = nil
+        end
+    end
+    if not next(requestedItems) and pollFrame then pollFrame:Hide() end
+end
+
 function Needs:RequestItem(itemID)
     itemID = tonumber(itemID)
-    if not itemID or requestedItems[itemID] then return end
-    requestedItems[itemID] = true
+    if not itemID or itemID <= 0 or requestedItems[itemID] then return end
+    requestedItems[itemID] = ((GetTime and GetTime()) or 0) + 15
     if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, itemID) end
+    TooltipQuery(itemID)
+    if not pollFrame and CreateFrame then
+        pollFrame = CreateFrame("Frame")
+        local acc = 0
+        pollFrame:SetScript("OnUpdate", function(_, elapsed)
+            acc = acc + elapsed
+            if acc >= 0.5 then acc = 0; PollItems() end
+        end)
+    end
+    if pollFrame then pollFrame:Show() end
 end
 
 function Needs:GetItemName(itemID)
-    local name = GetItemInfo and GetItemInfo(itemID)
-    if not name then self:RequestItem(itemID) end
-    return name
+    itemID = tonumber(itemID)
+    if not itemID then return nil end
+    local name = ApiItemInfo(itemID)
+    if name then return name end
+    if tipNames[itemID] then return tipNames[itemID] end
+    -- A vault item already carries its name
+    local inv = VM.db and VM.db.inventory
+    for _, t in pairs((inv and inv.tabs) or {}) do
+        for _, it in pairs((type(t) == "table" and t.items) or {}) do
+            if type(it) == "table" and tonumber(it.itemID) == itemID and it.name and it.name ~= "" then return it.name end
+        end
+    end
+    self:RequestItem(itemID)
+    return nil
 end
 
 function Needs:GetItemIcon(itemID)
-    if GetItemInfoInstant then
-        local _, _, _, _, icon = GetItemInfoInstant(itemID)
-        if icon then return icon end
+    itemID = tonumber(itemID)
+    if not itemID then return nil end
+    local instant = GetItemInfoInstant or (C_Item and C_Item.GetItemInfoInstant)
+    if instant then
+        local ok, _, _, _, _, icon = pcall(instant, itemID)
+        if ok and icon then return icon end
     end
-    if GetItemIcon then return GetItemIcon(itemID) end
-    return nil
+    local iconFn = GetItemIcon or (C_Item and C_Item.GetItemIconByID)
+    if iconFn then
+        local ok, icon = pcall(iconFn, itemID)
+        if ok and icon then return icon end
+    end
+    local _, _, icon = ApiItemInfo(itemID)
+    return icon
+end
+
+-- Items on this character and in the vault, for the New Need picker: { id, name, have }
+function Needs:GetPickableItems(filter)
+    local seen, list = {}, {}
+    filter = (filter and filter ~= "" and not tonumber(filter)) and filter:lower() or nil
+    local function Add(id, name, count)
+        id = tonumber(id)
+        if not id then return end
+        if seen[id] then seen[id].have = seen[id].have + (count or 0) return end
+        name = name or self:GetItemName(id) or ("Item " .. id)
+        if filter and not name:lower():find(filter, 1, true) then return end
+        local e = { id = id, name = name, have = count or 0 }
+        seen[id] = e
+        table.insert(list, e)
+    end
+    local db = DB()
+    local me = VM:CanonicalActor(VM:GetPlayerName())
+    local mine = db and db.charInventory[me]
+    for id, n in pairs((mine and mine.bags) or {}) do Add(id, nil, n) end
+    for id, n in pairs((mine and mine.bank) or {}) do Add(id, nil, n) end
+    local inv = VM.db and VM.db.inventory
+    for _, t in pairs((inv and inv.tabs) or {}) do
+        for _, it in pairs((type(t) == "table" and t.items) or {}) do
+            if type(it) == "table" then Add(it.itemID, it.name, 0) end
+        end
+    end
+    table.sort(list, function(a, b) return a.name < b.name end)
+    return list
 end
 
 local function IsPlaceholderName(n, itemID)
@@ -249,10 +359,9 @@ local function IsPlaceholderName(n, itemID)
 end
 
 function Needs:GetItemLabel(need)
-    local name, link = nil, nil
-    if GetItemInfo then name, link = GetItemInfo(need.itemID) end
-    if not name then self:RequestItem(need.itemID) end
+    local name, link = ApiItemInfo(need.itemID)
     if link then return link end
+    name = name or self:GetItemName(need.itemID)
     if name then return name end
     if not IsPlaceholderName(need.itemName, need.itemID) then return need.itemName end
     return "|cff999999Item " .. tostring(need.itemID) .. " (loading)|r"
@@ -264,14 +373,12 @@ function Needs:OnItemInfo(itemID)
     if not itemID then return end
     requestedItems[itemID] = nil
     local db = DB()
+    local name = ApiItemInfo(itemID) or tipNames[itemID]
     local touched = false
     for _, n in pairs((db and db.needs) or {}) do
         if n.itemID == itemID then
             touched = true
-            if IsPlaceholderName(n.itemName, itemID) then
-                local name = GetItemInfo and GetItemInfo(itemID)
-                if name then n.itemName = name end
-            end
+            if IsPlaceholderName(n.itemName, itemID) and name then n.itemName = name end
         end
     end
     local f = _G["VaultManagerNewNeed"]
@@ -379,7 +486,7 @@ function Needs:CreateNeed(spec)
     if payMode == "DONATION" then payValue = 0 end
     local now = Now()
     local name = spec.itemName
-    if (not name or name == "") and GetItemInfo then name = GetItemInfo(itemID) end
+    if not name or name == "" then name = self:GetItemName(itemID) end
     local need = {
         id = spec.id or NewID("NEED"),
         itemID = itemID,

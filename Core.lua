@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 9
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.6.0-dev.2 (2026-11-30)"
+VM.BUILD = "1.6.0-dev.3 (2026-11-30)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -2152,6 +2152,9 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
         local p = function(k, v) print(string.format("  %s: |cffffff00%s|r", k, tostring(v))) end
         print("|cff00ccff[Vault Manager Diagnostics]|r")
         p("Build", VM.BUILD or ("release " .. tostring(VM:GetAddonVersion())))
+        p("Item API", string.format("GetItemInfo %s, C_Item.GetItemInfo %s, GetItemInfoInstant %s, C_Item.RequestLoad %s, ChatEdit_InsertLink %s, ChatFrameUtil %s",
+            tostring(GetItemInfo ~= nil), tostring(C_Item ~= nil and C_Item.GetItemInfo ~= nil), tostring(GetItemInfoInstant ~= nil),
+            tostring(C_Item ~= nil and C_Item.RequestLoadItemDataByID ~= nil), tostring(ChatEdit_InsertLink ~= nil), tostring(ChatFrameUtil ~= nil)))
         p("Bank open (detected)", S and S:IsBankOpen())
         p("Bank open reason", S and S.bankOpenReason)
         p("Last bank activity (s ago)", S and S.lastBankActivityAt and string.format("%.1f", GetTime() - S.lastBankActivityAt) or "never")

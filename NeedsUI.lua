@@ -25,9 +25,15 @@ local function ItemIDFromText(text)
     if text == "" then return nil end
     local id = tonumber(text:match("item:(%d+)")) or tonumber(text)
     if id then return id end
-    if GetItemInfo then
-        local _, link = GetItemInfo(text)
-        if link then return tonumber(link:match("item:(%d+)")) end
+    local fn = GetItemInfo or (C_Item and C_Item.GetItemInfo)
+    if fn then
+        local ok, _, link = pcall(fn, text)
+        if ok and link then return tonumber(link:match("item:(%d+)")) end
+    end
+    -- A name of an item in my bags or the vault
+    local lower = text:lower()
+    for _, e in ipairs(Needs:GetPickableItems()) do
+        if e.name:lower() == lower then return e.id end
     end
     return nil
 end
@@ -441,9 +447,29 @@ function UI:ShowNewNeed()
         end
 
         Lbl("Item:")
-        f.itemBox = W.CreateModernEditBox(f, 270, 24, false)
+        f.itemBox = W.CreateModernEditBox(f, 206, 24, false)
         f.itemBox:SetPoint("TOPLEFT", 110, y)
         f.itemBox:SetScript("OnTextChanged", function() f:UpdatePreview() end)
+        f.pickBtn = W.CreateModernButton(f, 60, 24, "Pick", THEME.accent)
+        f.pickBtn:SetPoint("LEFT", f.itemBox, "RIGHT", 4, 0)
+        W.AttachHelp(f.pickBtn, "Choose from the items in your bags and bank and in the Guild Bank. Type part of a name first to narrow the list.")
+        f.pickBtn:SetScript("OnClick", function(selfBtn)
+            local items = Needs:GetPickableItems(f.itemBox:GetText())
+            local opts = {}
+            for i, e in ipairs(items) do
+                if i > 18 then break end
+                table.insert(opts, { key = e.id, label = e.have > 0 and string.format("%s (%d)", e.name, e.have) or e.name })
+            end
+            if #opts == 0 then
+                VM:Print("No matching items in your bags, bank or the Guild Bank. Open your bank once so Vault Manager can see it.")
+                return
+            end
+            UI:OpenChoiceMenu(selfBtn, opts, nil, function(id)
+                f.itemBox:SetText(tostring(id))
+                f.itemBox:ClearFocus()
+                f:UpdatePreview()
+            end)
+        end)
         y = y - 26
         f.itemIcon = f:CreateTexture(nil, "OVERLAY")
         f.itemIcon:SetSize(16, 16)
@@ -538,14 +564,15 @@ function UI:ShowNewNeed()
                 end
             else
                 self.itemIcon:Hide()
-                self.itemHint:SetText("Shift-click or drag an item here, or type its name or item ID.")
+                self.itemHint:SetText("Shift-click, drag or Pick an item, or type its name or item ID.")
             end
         end
 
         -- Drop an item from the bags onto the box
         local function TakeCursorItem()
-            local kind, cursorID, cursorLink = GetCursorInfo and GetCursorInfo()
-            if kind == "item" then
+            if not GetCursorInfo then return end
+            local kind, cursorID, cursorLink = GetCursorInfo()
+            if kind == "item" and (cursorID or cursorLink) then
                 f.itemBox:SetText(cursorLink or tostring(cursorID))
                 ClearCursor()
                 f:UpdatePreview()
@@ -557,17 +584,40 @@ function UI:ShowNewNeed()
 
         -- Shift-click an item while this window is open (and no chat line is being typed): the item goes
         -- into the box and the bag does not open its stack-split dialog
-        if ChatEdit_InsertLink and not UI.needsLinkHooked then
+        local function TakeLink(text)
+            local chatOpen = ChatEdit_GetActiveWindow and ChatEdit_GetActiveWindow()
+            if newNeedFrame and newNeedFrame:IsShown() and not chatOpen and type(text) == "string" and text:find("item:") then
+                newNeedFrame.itemBox:SetText(text)
+                newNeedFrame:UpdatePreview()
+                return true
+            end
+            return false
+        end
+        if not UI.needsLinkHooked then
             UI.needsLinkHooked = true
-            local orig = ChatEdit_InsertLink
-            ChatEdit_InsertLink = function(text, ...)
-                local chatOpen = ChatEdit_GetActiveWindow and ChatEdit_GetActiveWindow()
-                if newNeedFrame and newNeedFrame:IsShown() and not chatOpen and type(text) == "string" and text:find("item:") then
-                    newNeedFrame.itemBox:SetText(text)
-                    newNeedFrame:UpdatePreview()
-                    return true
+            if ChatEdit_InsertLink then
+                local orig = ChatEdit_InsertLink
+                ChatEdit_InsertLink = function(text, ...)
+                    if TakeLink(text) then return true end
+                    return orig(text, ...)
                 end
-                return orig(text, ...)
+            end
+            if ChatFrameUtil and ChatFrameUtil.InsertLink then
+                local origU = ChatFrameUtil.InsertLink
+                ChatFrameUtil.InsertLink = function(text, ...)
+                    if TakeLink(text) then return true end
+                    return origU(text, ...)
+                end
+            end
+            -- Bag addons with their own click handling: take the link and close a stack-split dialog
+            if hooksecurefunc and HandleModifiedItemClick then
+                hooksecurefunc("HandleModifiedItemClick", function(link)
+                    if TakeLink(link) and C_Timer and C_Timer.After then
+                        C_Timer.After(0, function()
+                            if StackSplitFrame and StackSplitFrame:IsShown() then StackSplitFrame:Hide() end
+                        end)
+                    end
+                end)
             end
         end
     end

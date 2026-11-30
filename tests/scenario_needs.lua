@@ -135,3 +135,18 @@ M.items[4625] = { name = "Firebloom", link = "|cffffffff|Hitem:4625::::::::60:::
 M.fire("GET_ITEM_INFO_RECEIVED", 4625, true)
 check("name filled in when the item data arrives", n2.itemName == "Firebloom" and Needs:GetItemLabel(n2):find("Firebloom") ~= nil)
 M.dumpErrors("item input")
+
+-- 11) Pick list: own bags and the vault, filtered by typed text; drag with an empty cursor does nothing
+Needs:ScanOwnInventory(false)
+local picks = Needs:GetPickableItems("rune")
+check("pick list filters by name", #picks == 1 and picks[1].id == 14047)
+check("pick list without filter has bag and vault items", #Needs:GetPickableItems("") >= 2)
+M.cursor = nil
+f.itemBox:SetText("")
+local drop = f.itemBox.__scripts and f.itemBox.__scripts.OnReceiveDrag
+if drop then drop(f.itemBox) end
+check("drop with empty cursor leaves the box empty", f.itemBox:GetText() == "")
+M.cursor = { id = 14047, count = 5 }
+if drop then drop(f.itemBox) end
+check("drop takes the cursor item", f.itemBox:GetText():find("14047") ~= nil)
+M.dumpErrors("pick")
