@@ -20,6 +20,9 @@ local function PlainText(s)
 end
 
 local function ReqLabel(req)
+    if req.priceMode == "NEED_PAYOUT" then
+        return string.format("guild need payout (%s)", VM:FormatMoneyPlain(tonumber(req.goldAmount or req.quotedTotalPrice) or 0))
+    end
     if req.isGoldRequest then
         return string.format("gold request (%s)", VM:FormatMoneyPlain(tonumber(req.goldAmount or req.quotedTotalPrice) or 0))
     end
@@ -344,7 +347,9 @@ function D:OnRequestUpdated(old, new)
     if changedAt <= 0 or math.abs(time() - changedAt) > NOTIFY_MAX_AGE then return end
     local label = ReqLabel(new)
     local msg
-    if new.status == "APPROVED" and (not old or old.status == "PENDING") then
+    if new.status == "APPROVED" and not old and new.priceMode == "NEED_PAYOUT" then
+        msg = string.format("You will receive a %s for the items you gave the guild.", label)
+    elseif new.status == "APPROVED" and (not old or old.status == "PENDING") then
         msg = string.format("Your request for %s was approved by %s.", label, new.approvedBy or "an officer")
     elseif new.status == "PREPARED" then
         local how = (new.deliveryPref == "TRADE") and (" Open a trade with " .. (new.preparedBy or "the officer") .. ".")

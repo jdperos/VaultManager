@@ -45,12 +45,12 @@ M.dumpErrors("final")
 -- Sync compatibility line in Settings (replaces the bare protocol number)
 M.playerRank = 1; M.playerName = "Thallock"
 -- same protocol, but Mango runs an older addon version (the mock client reports 1.4.3)
-recv("HELLO|8|1|0|0|0|0|0|1.4.3", "Raidboss")
-recv("HELLO|8|1|0|0|0|0|0|1.4.2", "Mango")
+recv("HELLO|9|1|0|0|0|0|0|1.4.3", "Raidboss")
+recv("HELLO|9|1|0|0|0|0|0|1.4.2", "Mango")
 local seen, outdated = VM.Comms:GetPeerCompatibility()
 check("peers seen and outdated member detected", seen == 2 and #outdated == 1 and outdated[1] == "Mango")
 -- VER reply from a member who was already online: version and data state recorded, no data sync triggered
-recv("VER|8|1|1.4.3|1.5.1-dev.7|0|0|0", "Kaiju Noy")
+recv("VER|9|1|1.4.3|1.5.1-dev.7|0|0|0", "Kaiju Noy")
 local st = {} for _, p in ipairs(VM.Comms:GetPeerStatusList()) do st[p.name] = p end
 check("VER reply recorded with build", st["Kaiju Noy"] and st["Kaiju Noy"].build == "1.5.1-dev.7" and st["Kaiju Noy"].versionState == "same")
 check("older member listed as older", st["Mango"] and st["Mango"].versionState == "older")

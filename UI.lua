@@ -558,6 +558,21 @@ local function CreateScrollArea(parent, topOffset, bottomOffset)
     return sf
 end
 
+-- Shared widgets for panels defined in other files (Guild Needs)
+UI.W = {
+    THEME = THEME,
+    ApplyModernBackdrop = ApplyModernBackdrop,
+    SetButtonAccent = SetButtonAccent,
+    ApplyButtonState = ApplyButtonState,
+    AttachHelp = AttachHelp,
+    CreateModernButton = CreateModernButton,
+    CreateModernEditBox = CreateModernEditBox,
+    CreateModernDropdown = CreateModernDropdown,
+    CreateScrollArea = CreateScrollArea,
+    ShowItemTooltip = ShowItemTooltip,
+    HideItemTooltip = HideItemTooltip,
+}
+
 local function HideAllPopups()
     if rosterPickerFrame then rosterPickerFrame:Hide() end
     if qtyPickerFrame then qtyPickerFrame:Hide() end
@@ -842,6 +857,7 @@ local TAB_HELP = {
     },
 }
 
+UI.TAB_HELP = TAB_HELP
 local tabHelpFrame
 -- Members & Versions: who runs Vault Manager, which version, and whether their data was current
 local function BuildSyncStatusText()
@@ -1966,23 +1982,16 @@ function UI:CreateMainFrame()
                 mainFrame:Hide()
             end
         elseif key == "TAB" or key == "PADLSHOULDER" or key == "PADRSHOULDER" then
-            local delta = (key == "PADLSHOULDER") and -1 or 1
-            local nextTab = STATE.currentTab + delta
-            if nextTab > 6 then nextTab = 1 elseif nextTab < 1 then nextTab = 6 end
-            UI:SelectTab(nextTab)
+            UI:CycleTab((key == "PADLSHOULDER") and -1 or 1)
         end
     end)
     if mainFrame.SetScript then
         pcall(function()
             mainFrame:SetScript("OnGamePadButtonDown", function(_, button)
                 if button == "PADLSHOULDER" then
-                    local prevTab = STATE.currentTab - 1
-                    if prevTab < 1 then prevTab = 6 end
-                    UI:SelectTab(prevTab)
+                    UI:CycleTab(-1)
                 elseif button == "PADRSHOULDER" then
-                    local nextTab = STATE.currentTab + 1
-                    if nextTab > 6 then nextTab = 1 end
-                    UI:SelectTab(nextTab)
+                    UI:CycleTab(1)
                 elseif button == "PAD2" then
                     if qtyPickerFrame and qtyPickerFrame:IsShown() then
                         qtyPickerFrame:Hide()
@@ -2144,11 +2153,13 @@ function UI:CreateMainFrame()
     mainFrame.scanInfo:SetJustifyH("RIGHT")
     mainFrame.scanInfo:SetTextColor(0.65, 0.70, 0.78)
 
-    local tabNames = { "Vault & Requests", "Requests", "Ledger", "Ranking", "Roster & Mains", "Settings" }
+    local tabNames = { "Vault & Requests", "Requests", "Ledger", "Ranking", "Roster & Mains", "Settings", "Guild Needs" }
+    -- Panel index -> position in the nav bar (Guild Needs sits next to Requests)
+    local NAV_POS = { 1, 2, 4, 5, 6, 7, 3 }
     mainFrame.navButtons = {}
     for i, name in ipairs(tabNames) do
-        local btn = CreateModernButton(mainFrame, 124, 28, name)
-        btn:SetPoint("TOPLEFT", 14 + (i - 1) * 128, -48)
+        local btn = CreateModernButton(mainFrame, 106, 28, name)
+        btn:SetPoint("TOPLEFT", 14 + (NAV_POS[i] - 1) * 110, -48)
 
         btn.activeBar = btn:CreateTexture(nil, "OVERLAY")
         btn.activeBar:SetHeight(2)
@@ -2164,7 +2175,7 @@ function UI:CreateMainFrame()
     end
 
     mainFrame.panels = {}
-    for i = 1, 6 do
+    for i = 1, 7 do
         local p = CreateFrame("Frame", nil, mainFrame, "BackdropTemplate")
         p:SetPoint("TOPLEFT", 14, -84)
         p:SetPoint("BOTTOMRIGHT", -14, 14)
@@ -2179,6 +2190,7 @@ function UI:CreateMainFrame()
     self:BuildRankingPanel(mainFrame.panels[4])
     self:BuildRosterPanel(mainFrame.panels[5])
     self:BuildSettingsPanel(mainFrame.panels[6])
+    if self.BuildNeedsPanel then self:BuildNeedsPanel(mainFrame.panels[7]) end
 end
 
 --------------------------------------------------------------------------------
@@ -3338,6 +3350,7 @@ function UI:RefreshRequests()
                         local gAmt = tonumber(req.goldAmount or req.quotedTotalPrice or req.quotedUnitPrice) or 0
                         local catLbl = (VM.Ledger and VM.Ledger.GetGuildCategoryLabel and VM.Ledger:GetGuildCategoryLabel(req.guildCategory)) or "Raid"
                         local catTag = string.format(" |cff26a6f2[%s]|r", catLbl)
+                        if req.priceMode == "NEED_PAYOUT" then catTag = " |cffffd700[Guild Need payout]|r" end
                         local reasonTxt = (req.reason and req.reason ~= "") and (" — " .. req.reason) or ""
                         local leftTag = prepLeftGuild and " |cffff4444[OFFICER GONE]|r" or ""
                         row.info:SetText(string.format("[%s]  %s  —  |cffffd700Gold Request:|r%s %s|cffcccccc%s|r%s",
@@ -4045,6 +4058,8 @@ function UI:RefreshLedger()
                         noteTag = " |cff44dd77[PAYMENT]|r" .. noteTag
                     elseif tx.source == "REFUND" then
                         noteTag = " |cff26a6f2[REFUND]|r" .. noteTag
+                    elseif tx.source == "NEED_PAYOUT" then
+                        noteTag = " |cffffd700[GUILD NEED PAYOUT]|r" .. noteTag
                     elseif tx.source == "DEBT_WRITEOFF" then
                         noteTag = (tx.type == "IN") and (" |cffff5555[UNPAID — WRITTEN OFF]|r" .. noteTag)
                             or (" |cffff5555[UNPAID DEBT WRITTEN OFF]|r" .. noteTag)
@@ -5370,6 +5385,12 @@ function UI:BuildSettingsPanel(panel)
     end)
     table.insert(memItems, rNewer)
 
+    local rNeeds = MakeSettingRow(mem, "Guild needs notices", "Tell me when officers add an item the guild needs, and at login when I carry something the guild needs.")
+    panel.needsNotifCb = AddRowCheck(rNeeds, "Chat messages about guild needs.", function(cb)
+        GetUIPrefs().notifyNeeds = cb:GetChecked() and true or false
+    end)
+    table.insert(memItems, rNeeds)
+
     table.insert(memItems, MakeGroupTitle(mem, "|cff26a6f2My Requests|r"))
     local rDeliv = MakeSettingRow(mem, "Delivery preference", "Officers see this on your new requests.")
     panel.delivDropdown = AddRowDropdown(rDeliv, 140, DELIVERY_OPTIONS, function()
@@ -5594,6 +5615,7 @@ function UI:RefreshSettings()
     if panel.legacyFilterCb then panel.legacyFilterCb:SetChecked(uiPrefs.showLegacyRanking ~= false) end
     if panel.chatNotifCb then panel.chatNotifCb:SetChecked(uiPrefs.enableChatNotifications ~= false) end
     if panel.newerVerNotifCb then panel.newerVerNotifCb:SetChecked(uiPrefs.notifyNewerVersion ~= false) end
+    if panel.needsNotifCb then panel.needsNotifCb:SetChecked(uiPrefs.notifyNeeds ~= false) end
     if panel.diagInfo then
         local gKey = VM:GetActiveGuildKey() or "None"
         local inv = VM.db and VM.db.inventory
@@ -6214,10 +6236,20 @@ function UI:RefreshAllTabs()
     self:RefreshRanking()
     self:RefreshRoster()
     self:RefreshSettings()
+    if self.RefreshNeeds then self:RefreshNeeds() end
+end
+
+-- Tab key / shoulder buttons follow the order of the nav bar
+local NAV_ORDER = { 1, 2, 7, 3, 4, 5, 6 }
+function UI:CycleTab(delta)
+    local pos = 1
+    for i, t in ipairs(NAV_ORDER) do if t == STATE.currentTab then pos = i end end
+    pos = ((pos - 1 + delta) % #NAV_ORDER) + 1
+    self:SelectTab(NAV_ORDER[pos])
 end
 
 function UI:SelectTab(tabIndex)
-    if not tabIndex or tabIndex < 1 or tabIndex > 6 then return end
+    if not tabIndex or tabIndex < 1 or tabIndex > 7 then return end
     STATE.currentTab = tabIndex
     HideAllPopups()
     self:RefreshAll()
@@ -6262,7 +6294,7 @@ function UI:RefreshAll()
     if VM.isUnguilded then
         mainFrame.scanInfo:SetText("Not in a guild")
         self:UpdateScanStatusButton()
-        for i = 1, 6 do
+        for i = 1, 7 do
             if mainFrame.panels[i] then
                 mainFrame.panels[i]:Hide()
             end
@@ -6297,7 +6329,8 @@ function UI:RefreshAll()
         end
     end
 
-    for i = 1, 6 do
+    if self.UpdateNeedsTabLabel then self:UpdateNeedsTabLabel() end
+    for i = 1, 7 do
         local btn = mainFrame.navButtons[i]
         local panel = mainFrame.panels[i]
         if btn and panel then
@@ -6327,5 +6360,6 @@ function UI:RefreshAll()
     elseif STATE.currentTab == 4 then self:RefreshRanking()
     elseif STATE.currentTab == 5 then self:RefreshRoster()
     elseif STATE.currentTab == 6 then self:RefreshSettings()
+    elseif STATE.currentTab == 7 and self.RefreshNeeds then self:RefreshNeeds()
     end
 end

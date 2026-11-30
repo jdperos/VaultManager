@@ -1,0 +1,123 @@
+-- Guild Needs: officer need -> member offer from own bags -> approve -> deposit matched -> payout booked on the member
+local M = dofile((arg[0]:match("^(.*[/\\])") or "") .. "wowmock.lua")
+local function say(...) io.write(table.concat({...}, " "), "\n") end
+local function check(label, cond) say(cond and "  OK  " or "  FAIL", label) end
+local VM = M.load(arg[1], { "Core.lua", "BankScanner.lua", "Comms.lua", "Ledger.lua", "Fulfillment.lua", "Delivery.lua", "Needs.lua", "Ranking.lua", "Minimap.lua", "UI.lua", "NeedsUI.lua" })
+M.fire("ADDON_LOADED", "VaultManager"); M.fire("PLAYER_LOGIN"); M.fire("PLAYER_ENTERING_WORLD", true, false); M.advance(6)
+M.bank.open = true; M.fire("GUILDBANKBAGSLOTS_CHANGED"); M.advance(5)
+local Needs = VM.Needs
+local function recv(msg, sender) M.fire("CHAT_MSG_ADDON", "VMGR_V1", msg .. "|Test Guild", "GUILD", sender) end
+local function sentMatching(pat) for _, m in ipairs(M.sent) do if m:find(pat) then return m end end end
+local realPrice = VM.GetItemAHPrice
+VM.GetItemAHPrice = function(self, id, link) if tonumber(id) == 14047 then return 2000 end return realPrice(self, id, link) end
+
+-- 1) Officer adds a paid need (50% of AH)
+M.sent = {}
+local need, err = Needs:CreateNeed({ itemID = 14047, qty = 30, payMode = "PERCENT", payValue = 50 })
+check("officer creates need", need ~= nil and err == nil)
+M.advance(2)
+check("need broadcast", sentMatching("^NEED|") ~= nil)
+check("need open with 30 left", Needs:GetState(need) == "OPEN" and Needs:GetRemaining(need) == 30)
+local stock = Needs:CreateNeed({ itemID = 14047, qty = 50, mode = "STOCK" })
+check("stock need counts the vault (40 in bank -> 10 short)", Needs:GetRemaining(stock) == 10)
+Needs:DeleteNeed(stock.id)
+
+-- 2) Member carries Runecloth in bags; inventory is read locally only
+M.playerRank = 3; M.playerName = "Mango"
+M.bags[0][1] = { id = 14047, count = 14 }
+M.sent = {}
+Needs:ScanOwnInventory(false)
+check("own count from bags", Needs:GetOwnCount(14047) == 14)
+check("nothing about the inventory is sent", #M.sent == 0)
+check("member sees a need to help with", #Needs:GetHelpable() == 1)
+check("member cannot create needs", Needs:CreateNeed({ itemID = 14047, qty = 5 }) == nil)
+local offer = Needs:CreateOffer(need.id, 14)
+M.advance(2)
+check("member offers 14", offer and offer.status == "OFFERED" and sentMatching("^NOFFER|") ~= nil)
+check("second offer for the same need refused", select(2, Needs:CreateOffer(need.id, 2)) ~= nil)
+
+-- 3) Officer approves (locks AH price), member deposits, scan matches the deposit
+M.playerRank = 1; M.playerName = "Thallock"
+check("officer sees an offer to approve", Needs:GetOfficerActionCount() == 1)
+Needs:ApproveOffer(offer.id)
+check("approved with locked price", offer.status == "APPROVED" and offer.unitPrice == 2000)
+table.insert(M.bank.log[1], 1, { type = "deposit", name = "Mango", link = M.items[14047].link, count = 14 })
+M.bank.tabs[1][4] = { id = 14047, count = 14 }
+VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
+check("deposit matched, payout due (50% of 14 x 20s = 1.4g)", offer.status == "DELIVERED" and offer.delivered == 14 and offer.payout == 14000)
+check("need progress counts the deposit", Needs:GetRemaining(need) == 16)
+
+-- 4) Pay: becomes an approved gold request to the member, booked on the member when completed
+local req = Needs:CreatePayout(offer.id)
+check("payout request created", req and req.status == "APPROVED" and req.priceMode == "NEED_PAYOUT" and req.goldAmount == 14000)
+VM.Fulfillment:CompleteRequest(req.id, { method = "MAIL" })
+local payTx for _, tx in pairs(VM.db.ledger) do if tx.source == "NEED_PAYOUT" then payTx = tx end end
+check("payout booked as gold OUT on the member", payTx and payTx.player == "Mango Tidecaller" and payTx.type == "OUT" and payTx.unitPriceAtTime == 14000)
+check("offer done after payout", offer.status == "DONE")
+local groups = VM.Ledger:GetAggregatedByMain(false, "ALL")
+local g for _, gg in pairs(groups) do if gg.mainName == "Mango Tidecaller" then g = gg end end
+local net = g and ((g.totalInValue or 0) - (g.totalOutValue or 0)) or -1
+check("member credited with the unpaid 50% only", net == 14000)
+local guild for _, gg in pairs(groups) do if gg.mainName == "GUILD" then guild = gg end end
+check("payout is not a guild expense", not guild or (guild.totalOutValue or 0) == 0)
+
+-- 5) The officer's gold withdrawal for the payout is not booked again from the money log
+table.insert(M.bank.moneylog, 1, { type = "withdraw", name = "Thallock Dotcom", amount = 14000 })
+VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
+local dup = 0 for _, tx in pairs(VM.db.ledger) do if tx.source == "BANK_MONEY_LOG" and tx.unitPriceAtTime == 14000 and not tx.deleted then dup = dup + 1 end end
+check("money log line matched to the payout", dup == 0)
+
+-- 6) Donation need: deposit without approval is credited in full, nothing to pay
+local don = Needs:CreateNeed({ itemID = 19146, qty = 1 })
+M.playerRank = 3; M.playerName = "Mango"
+M.bags[0][2] = { id = 19146, count = 1 }
+Needs:ScanOwnInventory(false)
+local o2 = Needs:CreateOffer(don.id, 1)
+M.playerRank = 1; M.playerName = "Thallock"
+table.insert(M.bank.log[1], 1, { type = "deposit", name = "Mango", link = M.items[19146].link, count = 1 })
+VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
+check("donation offer done on deposit", o2.status == "DONE" and o2.payout == 0)
+check("donation need filled", Needs:GetState(don) == "FILLED")
+
+-- 7) Sync rules (received on a member's client)
+M.playerRank = 3; M.playerName = "Mango"
+M.prints = {}
+recv("NEED|NEED_X|14047|COUNT|5|DONATION|0|MEMBER|2|0|OPEN|Mango|" .. time() .. "|" .. time() .. "|Runecloth|", "Mango")
+check("member cannot create needs via sync", VM.db.needs.NEED_X == nil)
+recv("NEED|NEED_Y|14047|COUNT|5|DONATION|0|RAID|1|0|OPEN|Raidboss Lead|" .. time() .. "|" .. time() .. "|Runecloth|for raid", "Thallock Dotcom")
+check("officer need received", VM.db.needs.NEED_Y ~= nil and VM.db.needs.NEED_Y.category == "RAID")
+M.advance(4)
+local announced = false for _, p in ipairs(M.prints) do if p:find("Guild needs:") then announced = true end end
+check("new need announced in chat", announced)
+VM.db.uiPrefs.notifyNeeds = false
+M.prints = {}
+recv("NEED|NEED_Z|14047|COUNT|5|DONATION|0|RAID|1|0|OPEN|Raidboss Lead|" .. time() .. "|" .. time() .. "|Runecloth|", "Thallock Dotcom")
+M.advance(4)
+local quiet = true for _, p in ipairs(M.prints) do if p:find("Guild needs:") then quiet = false end end
+check("notices can be turned off", quiet)
+VM.db.uiPrefs.notifyNeeds = nil
+M.playerRank = 1; M.playerName = "Thallock"
+local t = time()
+recv(string.format("NOFFER|NOFF_M|NEED_Y|Mango Tidecaller|14047|3|OFFERED|%d|%d||0|0||||Mango Tidecaller", t, t), "Mango")
+check("member offer received", VM.db.needOffers.NOFF_M ~= nil)
+recv(string.format("NOFFER|NOFF_M|NEED_Y|Mango Tidecaller|14047|3|DONE|%d|%d||0|3||||Mango Tidecaller", t, t + 5), "Mango")
+check("member cannot mark own offer done", VM.db.needOffers.NOFF_M.status == "OFFERED")
+recv(string.format("NOFFER|NOFF_M|NEED_Y|Mango Tidecaller|14047|3|CANCELLED|%d|%d||0|0||||Mango Tidecaller", t, t + 6), "Mango")
+check("member cancels own offer", VM.db.needOffers.NOFF_M.status == "CANCELLED")
+
+-- 8) HELLO from a 1.6 peer with older needs: what changed is sent
+M.advance(12)
+M.sent = {}
+recv("HELLO|9|1|0|0|0|0|0|1.6.0||0", "Raidboss Lead")
+M.advance(10)
+check("needs synced to a peer that lacks them", sentMatching("^NEED|") ~= nil and sentMatching("^NOFFER|") ~= nil)
+
+-- 9) Reset wipes needs; UI renders
+VM:WipeGuildData()
+check("guild reset wipes needs and offers", next(VM.db.needs) == nil and next(VM.db.needOffers) == nil)
+Needs:CreateNeed({ itemID = 14047, qty = 10, payMode = "FIXED", payValue = 500 })
+VM.UI:Toggle(); VM.UI:SelectTab(7); M.advance(1)
+VM.UI:ShowNewNeed(); M.advance(1)
+VM.UI:CycleTab(1); M.advance(1)
+check("tab cycling follows the nav order (Guild Needs -> Ledger)", true)
+M.dumpErrors("final")

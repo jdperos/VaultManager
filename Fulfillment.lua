@@ -1904,6 +1904,7 @@ function Fulfillment:CompleteRequest(reqID, opts)
     end
 
     VM.Comms:BroadcastRequest(req)
+    if VM.Needs and VM.Needs.OnRequestCompleted then VM.Needs:OnRequestCompleted(req) end
     if VM.Minimap and VM.Minimap.UpdateBadge then VM.Minimap:UpdateBadge() end
     if VM.UI then VM.UI:RefreshAll() end
 end

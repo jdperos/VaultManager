@@ -81,6 +81,7 @@ end
 function Ledger:RecordGoldFulfillment(req, officerName, customTimestamp)
     local amount = tonumber(req.goldAmount or req.quotedTotalPrice or req.quotedUnitPrice) or 0
     if amount <= 0 then return nil end
+    if req.priceMode == "NEED_PAYOUT" then return self:RecordNeedPayout(req, officerName, customTimestamp) end
 
     local now = time()
     local txTimestamp = customTimestamp or now
@@ -114,6 +115,48 @@ function Ledger:RecordGoldFulfillment(req, officerName, customTimestamp)
         deleted = false
     }
 
+    VM.db.ledger[tx.id] = tx
+    VM.Comms:BroadcastTransaction(tx)
+    return tx
+end
+
+-- Guild Needs payout: gold paid to a member for items the guild needed. Charged to that member, so the
+-- member keeps only the unpaid part of the item's value as contribution. rawSender = the officer who
+-- withdrew the gold, so the officer's money log line is matched and not booked again.
+function Ledger:RecordNeedPayout(req, officerName, customTimestamp)
+    local amount = tonumber(req.goldAmount or req.quotedTotalPrice) or 0
+    if amount <= 0 then return nil end
+    for _, ex in pairs(VM.db.ledger) do
+        if ex.source == "NEED_PAYOUT" and ex.fulfillmentId == req.id and not ex.deleted then return ex end
+    end
+    local now = time()
+    local member = VM:NormalizeName(req.requester)
+    local mover = VM:NormalizeName((req.preparedBy and req.preparedBy ~= "") and req.preparedBy or officerName)
+    if mover == "" then mover = VM:GetPlayerName() end
+    local tx = {
+        id = GenerateTxID("GOLD_OUT"),
+        type = "OUT",
+        player = member,
+        rawSender = mover,
+        attributedTo = member,
+        itemID = 0,
+        itemLink = "GOLD",
+        itemName = "Gold Withdrawal",
+        count = 1,
+        unitPriceAtTime = amount,
+        chargedUnitPrice = amount,
+        chargedTotalPrice = amount,
+        note = req.reason or "Guild need payout",
+        timestamp = customTimestamp or now,
+        updatedAt = now,
+        officer = VM:NormalizeName(officerName),
+        source = "NEED_PAYOUT",
+        fulfillmentId = req.id,
+        recipient = member,
+        isFFA = false,
+        isManual = false,
+        deleted = false
+    }
     VM.db.ledger[tx.id] = tx
     VM.Comms:BroadcastTransaction(tx)
     return tx
@@ -286,7 +329,7 @@ end
 local TAB_DUP_SKIP_SOURCES = {
     TAB_PURCHASE = true, GOLD_REQUEST = true, GUILD_EXPENSE = true, MANUAL = true, MANUAL_GOLD = true,
     MANUAL_ASSIGN = true, MANUAL_ASSIGN_PAYMENT = true, PAYMENT = true, DEBT_WRITEOFF = true,
-    WRITE_OFF = true, TRANSFER = true,
+    WRITE_OFF = true, TRANSFER = true, NEED_PAYOUT = true,
 }
 function Ledger:MergeTabPurchaseDuplicates()
     if not VM:IsOfficer() or not VM.db or not VM.db.ledger then return 0 end
@@ -1544,6 +1587,7 @@ function Ledger:CleanupDuplicates()
         WRITE_OFF = true,
         TAB_PURCHASE = true,
         GUILD_EXPENSE = true,
+        NEED_PAYOUT = true,
     }
 
     local groups = {}

@@ -1,0 +1,846 @@
+-- Vault Manager: Guild Needs (1.6.0)
+-- Officers list items the guild needs; members see what they (or their own characters in the guild)
+-- carry in bags and bank, offer items and deposit them. Members' inventories are never sent to anyone:
+-- only an offer the member makes is synced.
+--
+-- Accounting: the deposit is booked as today (BANK_LOG IN at 100% AH). A paid need adds a payout
+-- (gold OUT on the member, source NEED_PAYOUT) through a normal gold request, so the member is credited
+-- with the unpaid part only (e.g. 50% of AH as donation).
+local VM = _G.VaultManager
+local Needs = {}
+VM.Needs = Needs
+
+Needs.PAY_MODES = { "DONATION", "PERCENT", "FIXED" }
+local OFFER_OPEN = { OFFERED = true, APPROVED = true }
+local NEW_NOTICE_WINDOW = 15 * 60
+local PRUNE_AFTER = 30 * 24 * 3600
+
+local function Now() return time() end
+
+local function DB()
+    local db = VM.db
+    if not db then return nil end
+    db.needs = db.needs or {}
+    db.needOffers = db.needOffers or {}
+    db.charInventory = db.charInventory or {}
+    return db
+end
+
+local function Prefs()
+    local db = VM.db
+    if not db then return {} end
+    db.uiPrefs = db.uiPrefs or {}
+    return db.uiPrefs
+end
+
+function Needs:NotificationsEnabled()
+    return Prefs().notifyNeeds ~= false
+end
+
+local function ItemIDFromLink(link)
+    if type(link) ~= "string" then return nil end
+    return tonumber(link:match("item:(%d+)"))
+end
+
+local function NewID(prefix)
+    return string.format("%s_%s_%d_%d", prefix, (VM:GetPlayerName() or "x"):gsub("%s", ""), Now(), math.random(1000, 9999))
+end
+
+--------------------------------------------------------------------------------
+-- Own inventory (local only, never synced)
+--------------------------------------------------------------------------------
+local function SlotCount(bag)
+    if C_Container and C_Container.GetContainerNumSlots then return C_Container.GetContainerNumSlots(bag) or 0 end
+    if GetContainerNumSlots then return GetContainerNumSlots(bag) or 0 end
+    return 0
+end
+
+local function SlotItem(bag, slot)
+    if C_Container and C_Container.GetContainerItemInfo then
+        local info = C_Container.GetContainerItemInfo(bag, slot)
+        if info then return info.hyperlink, info.stackCount or 1 end
+        return nil, 0
+    elseif GetContainerItemInfo then
+        local _, count, _, _, _, _, link = GetContainerItemInfo(bag, slot)
+        return link, count or 0
+    end
+    return nil, 0
+end
+
+local function CountBags(bags)
+    local counts = {}
+    for _, bag in ipairs(bags) do
+        for slot = 1, SlotCount(bag) do
+            local link, count = SlotItem(bag, slot)
+            local id = ItemIDFromLink(link)
+            if id then counts[id] = (counts[id] or 0) + (count or 1) end
+        end
+    end
+    return counts
+end
+
+function Needs:ScanOwnInventory(includeBank)
+    local db = DB()
+    if not db or VM.isUnguilded or not IsInGuild() then return end
+    local me = VM:CanonicalActor(VM:GetPlayerName())
+    if not me or me == "" or me == "UNATTRIBUTED" then return end
+    local entry = db.charInventory[me] or {}
+    entry.bags = CountBags({ 0, 1, 2, 3, 4 })
+    entry.at = Now()
+    if includeBank then
+        local bankBags = { BANK_CONTAINER or -1 }
+        local first = (NUM_BAG_SLOTS or 4) + 1
+        for b = first, first + (NUM_BANKBAGSLOTS or 6) - 1 do table.insert(bankBags, b) end
+        entry.bank = CountBags(bankBags)
+        entry.bankAt = Now()
+    end
+    db.charInventory[me] = entry
+end
+
+-- Characters of this account in this guild (this data is shared by the account's characters)
+function Needs:GetOwnCharacters()
+    local db = DB()
+    local list = {}
+    if not db then return list end
+    local roster = db.rosterCache
+    local hasRoster = roster and next(roster) ~= nil
+    for name in pairs(db.charInventory) do
+        if not hasRoster or VM:ResolveNameKey(roster, name) then
+            table.insert(list, name)
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+-- Total of an item on own characters, plus a per-character breakdown
+function Needs:GetOwnCount(itemID)
+    local db = DB()
+    local total, parts = 0, {}
+    if not db or not itemID then return 0, parts end
+    for _, name in ipairs(self:GetOwnCharacters()) do
+        local e = db.charInventory[name]
+        local b = (e.bags and e.bags[itemID]) or 0
+        local k = (e.bank and e.bank[itemID]) or 0
+        if b + k > 0 then
+            total = total + b + k
+            table.insert(parts, { name = name, bags = b, bank = k })
+        end
+    end
+    return total, parts
+end
+
+--------------------------------------------------------------------------------
+-- Needs: progress and pricing
+--------------------------------------------------------------------------------
+function Needs:GetBankCount(itemID)
+    local inv = VM.db and VM.db.inventory
+    local n = 0
+    if not inv or not inv.tabs then return 0 end
+    for _, t in pairs(inv.tabs) do
+        if type(t) == "table" and t.items then
+            for _, it in pairs(t.items) do
+                if type(it) == "table" and tonumber(it.itemID) == itemID then n = n + (tonumber(it.count) or 0) end
+            end
+        end
+    end
+    return n
+end
+
+-- Deposits of an item since a time (not deleted, not paired with a withdrawal)
+local depositCache = { at = -1, map = {} }
+function Needs:GetDepositedSince(itemID, since)
+    local nowGT = (GetTime and GetTime()) or 0
+    if depositCache.at ~= nowGT then depositCache = { at = nowGT, map = {} } end
+    local key = itemID .. ":" .. since
+    if depositCache.map[key] then return depositCache.map[key] end
+    local n = 0
+    for _, tx in pairs((VM.db and VM.db.ledger) or {}) do
+        if tx.type == "IN" and not tx.deleted and not tx.pairId and tonumber(tx.itemID) == itemID
+            and (tx.source == "BANK_LOG" or tx.source == "FFA_SCAN") and (tonumber(tx.timestamp) or 0) >= since then
+            n = n + (tonumber(tx.count) or 0)
+        end
+    end
+    depositCache.map[key] = n
+    return n
+end
+
+function Needs:InvalidateCaches()
+    depositCache = { at = -1, map = {} }
+end
+
+function Needs:GetRemaining(need)
+    local qty = tonumber(need.qty) or 0
+    if need.mode == "STOCK" then
+        return math.max(0, qty - self:GetBankCount(need.itemID))
+    end
+    return math.max(0, qty - self:GetDepositedSince(need.itemID, tonumber(need.createdAt) or 0))
+end
+
+function Needs:IsExpired(need)
+    local e = tonumber(need.expiresAt) or 0
+    return e > 0 and Now() > e
+end
+
+-- "OPEN", "FILLED", "EXPIRED", "CLOSED"
+function Needs:GetState(need)
+    if need.status ~= "OPEN" then return "CLOSED" end
+    if self:IsExpired(need) then return "EXPIRED" end
+    if self:GetRemaining(need) <= 0 then return "FILLED" end
+    return "OPEN"
+end
+
+function Needs:IsActive(need)
+    return need and self:GetState(need) == "OPEN"
+end
+
+-- Payout for n items at a locked AH unit price (rounded to the silver; donation = 0)
+function Needs:CalcPayout(need, unitPrice, n)
+    n = tonumber(n) or 0
+    if n <= 0 or not need then return 0 end
+    if need.payMode == "PERCENT" then
+        local raw = (tonumber(unitPrice) or 0) * ((tonumber(need.payValue) or 0) / 100) * n
+        return math.floor((raw + 50) / 100) * 100
+    elseif need.payMode == "FIXED" then
+        return math.floor((tonumber(need.payValue) or 0) * n)
+    end
+    return 0
+end
+
+function Needs:IsPaid(need)
+    return need and (need.payMode == "PERCENT" or need.payMode == "FIXED") and (tonumber(need.payValue) or 0) > 0
+end
+
+function Needs:DescribePay(need)
+    if need.payMode == "PERCENT" then
+        return string.format("pays %d%% of AH", tonumber(need.payValue) or 0)
+    elseif need.payMode == "FIXED" then
+        return "pays " .. VM:FormatMoneyPlain(tonumber(need.payValue) or 0) .. " each"
+    end
+    return "donation"
+end
+
+function Needs:GetItemLabel(need)
+    local name, link = nil, nil
+    if GetItemInfo then name, link = GetItemInfo(need.itemID) end
+    return link or name or need.itemName or ("Item " .. tostring(need.itemID))
+end
+
+function Needs:GetSortedNeeds(includeClosed)
+    local db = DB()
+    local list = {}
+    if not db then return list end
+    for _, n in pairs(db.needs) do
+        if n.status ~= "DELETED" and (includeClosed or self:GetState(n) == "OPEN") then
+            table.insert(list, n)
+        end
+    end
+    table.sort(list, function(a, b)
+        local pa, pb = tonumber(a.priority) or 2, tonumber(b.priority) or 2
+        if pa ~= pb then return pa < pb end
+        return (a.createdAt or 0) > (b.createdAt or 0)
+    end)
+    return list
+end
+
+function Needs:GetOffersFor(needId, openOnly)
+    local db = DB()
+    local list = {}
+    if not db then return list end
+    for _, o in pairs(db.needOffers) do
+        if o.needId == needId and (not openOnly or OFFER_OPEN[o.status] or o.status == "DELIVERED") then
+            table.insert(list, o)
+        end
+    end
+    table.sort(list, function(a, b) return (a.createdAt or 0) < (b.createdAt or 0) end)
+    return list
+end
+
+function Needs:GetPendingOfferCount(needId)
+    local n = 0
+    for _, o in ipairs(self:GetOffersFor(needId)) do
+        if OFFER_OPEN[o.status] then n = n + ((tonumber(o.count) or 0) - (tonumber(o.delivered) or 0)) end
+    end
+    return n
+end
+
+function Needs:GetMyOpenOffer(needId)
+    local me = VM:GetPlayerName()
+    for _, o in ipairs(self:GetOffersFor(needId)) do
+        if (OFFER_OPEN[o.status] or o.status == "DELIVERED") and VM:IsSameCharacter(o.member, me) then return o end
+    end
+    return nil
+end
+
+-- Offers waiting for an officer (approval of a paid offer or a payout)
+function Needs:GetOfficerActionCount()
+    local db = DB()
+    if not db then return 0 end
+    local n = 0
+    for _, o in pairs(db.needOffers) do
+        local need = db.needs[o.needId]
+        if need and ((o.status == "OFFERED" and self:IsPaid(need)) or (o.status == "DELIVERED" and not o.payoutReq)) then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+-- Open needs I can help with: { need, have, remaining }
+function Needs:GetHelpable()
+    local out = {}
+    for _, need in ipairs(self:GetSortedNeeds(false)) do
+        local have = self:GetOwnCount(need.itemID)
+        if have > 0 then
+            table.insert(out, { need = need, have = have, remaining = self:GetRemaining(need) })
+        end
+    end
+    return out
+end
+
+local function MaxTs()
+    local db = DB()
+    local m = 0
+    if not db then return 0 end
+    for _, n in pairs(db.needs) do m = math.max(m, tonumber(n.updatedAt) or 0) end
+    for _, o in pairs(db.needOffers) do m = math.max(m, tonumber(o.updatedAt) or 0) end
+    return m
+end
+Needs.GetMaxTimestamp = MaxTs
+
+--------------------------------------------------------------------------------
+-- Officer actions on needs
+--------------------------------------------------------------------------------
+function Needs:CreateNeed(spec)
+    if not VM:IsOfficer() then return nil, "Only officers can add guild needs." end
+    local db = DB()
+    if not db or not spec then return nil end
+    local itemID = tonumber(spec.itemID)
+    local qty = math.floor(tonumber(spec.qty) or 0)
+    if not itemID or itemID <= 0 then return nil, "Choose an item (shift-click it into the box, or type its name or ID)." end
+    if qty <= 0 then return nil, "Enter how many the guild needs." end
+    local payMode = spec.payMode or "DONATION"
+    local payValue = math.floor(tonumber(spec.payValue) or 0)
+    if payMode == "PERCENT" then payValue = math.max(1, math.min(100, payValue)) end
+    if payMode == "FIXED" and payValue <= 0 then return nil, "Enter the price per item." end
+    if payMode == "DONATION" then payValue = 0 end
+    local now = Now()
+    local name = spec.itemName
+    if (not name or name == "") and GetItemInfo then name = GetItemInfo(itemID) end
+    local need = {
+        id = spec.id or NewID("NEED"),
+        itemID = itemID,
+        itemName = name or ("Item " .. itemID),
+        mode = (spec.mode == "STOCK") and "STOCK" or "COUNT",
+        qty = qty,
+        payMode = payMode,
+        payValue = payValue,
+        category = (spec.category == "RAID") and "RAID" or "MEMBER",
+        priority = math.max(1, math.min(3, tonumber(spec.priority) or 2)),
+        expiresAt = tonumber(spec.expiresAt) or 0,
+        note = tostring(spec.note or ""):sub(1, 60),
+        status = "OPEN",
+        createdBy = VM:CanonicalActor(VM:GetPlayerName()),
+        createdAt = now,
+        updatedAt = now,
+    }
+    db.needs[need.id] = need
+    self:Broadcast(need)
+    self:Refresh()
+    return need
+end
+
+function Needs:UpdateNeed(needId, changes)
+    if not VM:IsOfficer() then return end
+    local db = DB()
+    local need = db and db.needs[needId]
+    if not need then return end
+    for k, v in pairs(changes or {}) do need[k] = v end
+    need.updatedAt = math.max(Now(), (need.updatedAt or 0) + 1)
+    self:Broadcast(need)
+    self:Refresh()
+end
+
+function Needs:CloseNeed(needId) self:UpdateNeed(needId, { status = "CLOSED" }) end
+function Needs:ReopenNeed(needId) self:UpdateNeed(needId, { status = "OPEN" }) end
+function Needs:DeleteNeed(needId)
+    self:UpdateNeed(needId, { status = "DELETED" })
+    -- Open offers of a deleted need are cancelled
+    for _, o in ipairs(self:GetOffersFor(needId)) do
+        if OFFER_OPEN[o.status] then self:SetOfferStatus(o, "CANCELLED") end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Offers
+--------------------------------------------------------------------------------
+function Needs:SetOfferStatus(offer, status, extra)
+    offer.status = status
+    for k, v in pairs(extra or {}) do offer[k] = v end
+    offer.by = VM:CanonicalActor(VM:GetPlayerName())
+    offer.updatedAt = math.max(Now(), (offer.updatedAt or 0) + 1)
+    self:BroadcastOffer(offer)
+end
+
+function Needs:CreateOffer(needId, count)
+    local db = DB()
+    local need = db and db.needs[needId]
+    if not need or not self:IsActive(need) then return nil, "This need is no longer open." end
+    count = math.floor(tonumber(count) or 0)
+    if count <= 0 then return nil, "Enter how many you want to give." end
+    if self:GetMyOpenOffer(needId) then return nil, "You already offered items for this need." end
+    local now = Now()
+    local me = VM:CanonicalActor(VM:GetPlayerName())
+    local offer = {
+        id = NewID("NOFF"),
+        needId = needId,
+        member = me,
+        itemID = need.itemID,
+        count = count,
+        status = "OFFERED",
+        createdAt = now,
+        updatedAt = now,
+        approvedBy = "",
+        unitPrice = 0,
+        delivered = 0,
+        depositTx = "",
+        payoutReq = "",
+        payout = 0,
+        by = me,
+    }
+    db.needOffers[offer.id] = offer
+    self:BroadcastOffer(offer)
+    if self:IsPaid(need) then
+        VM:Print(string.format("Offer sent: %dx %s. Wait for an officer to approve it, then deposit the items in the Guild Bank.", count, self:GetItemLabel(need)))
+    else
+        VM:Print(string.format("Offer sent: %dx %s. Deposit the items in the Guild Bank; you are credited automatically.", count, self:GetItemLabel(need)))
+    end
+    self:Refresh()
+    return offer
+end
+
+function Needs:CancelOffer(offerId)
+    local db = DB()
+    local o = db and db.needOffers[offerId]
+    if not o or not OFFER_OPEN[o.status] then return end
+    if not VM:IsSameCharacter(o.member, VM:GetPlayerName()) and not VM:IsOfficer() then return end
+    self:SetOfferStatus(o, "CANCELLED")
+    self:Refresh()
+end
+
+-- Officer: approve a paid offer (locks the AH price used for the payout)
+function Needs:ApproveOffer(offerId)
+    if not VM:IsOfficer() then return end
+    local db = DB()
+    local o = db and db.needOffers[offerId]
+    local need = o and db.needs[o.needId]
+    if not o or not need or o.status ~= "OFFERED" then return end
+    local unit = VM:GetItemAHPrice(need.itemID) or 0
+    self:SetOfferStatus(o, "APPROVED", { approvedBy = VM:CanonicalActor(VM:GetPlayerName()), unitPrice = unit })
+    self:Refresh()
+end
+
+function Needs:DeclineOffer(offerId)
+    if not VM:IsOfficer() then return end
+    local db = DB()
+    local o = db and db.needOffers[offerId]
+    if not o or not OFFER_OPEN[o.status] then return end
+    self:SetOfferStatus(o, "DECLINED")
+    self:Refresh()
+end
+
+-- Officer: delivered items are kept without payment (the member keeps the full credit)
+function Needs:KeepAsDonation(offerId)
+    if not VM:IsOfficer() then return end
+    local db = DB()
+    local o = db and db.needOffers[offerId]
+    if not o or o.status ~= "DELIVERED" then return end
+    self:SetOfferStatus(o, "DONE", { payout = 0 })
+    self:Refresh()
+end
+
+-- Officer: create the payout as an approved gold request to the member (Withdraw -> Mail/Trade -> Complete)
+function Needs:CreatePayout(offerId)
+    if not VM:IsOfficer() then return nil end
+    local db = DB()
+    local o = db and db.needOffers[offerId]
+    local need = o and db.needs[o.needId]
+    if not o or not need or o.status ~= "DELIVERED" then return nil end
+    if o.payoutReq and o.payoutReq ~= "" and VM.db.requests[o.payoutReq] then return VM.db.requests[o.payoutReq] end
+    local amount = tonumber(o.payout) or 0
+    if amount <= 0 then
+        self:SetOfferStatus(o, "DONE", { payout = 0 })
+        return nil
+    end
+    local now = Now()
+    local me = VM:GetPlayerName()
+    local label = need.itemName or ("Item " .. tostring(need.itemID))
+    local reqID = string.format("REQ_GOLD_%s_%d_%d", me:gsub("%s", ""), now, math.random(1000, 9999))
+    local req = {
+        id = reqID,
+        requester = o.member,
+        isGoldRequest = true,
+        guildCategory = need.category or "MEMBER",
+        itemID = 0, itemLink = "GOLD", itemName = "Gold Request",
+        count = 1, tab = 0,
+        goldAmount = amount,
+        status = "APPROVED",
+        createdAt = now, updatedAt = now,
+        approvedBy = me, approvedAt = now,
+        preparedBy = "", preparedAt = 0,
+        fulfilledBy = "", completedAt = 0, completedMethod = "",
+        quotedUnitPrice = amount, quotedTotalPrice = amount, priceAtRequest = amount,
+        priceMode = "NEED_PAYOUT", pricePercent = 0,
+        reason = string.format("Payout: %dx %s", tonumber(o.delivered) or 0, label):sub(1, 60),
+    }
+    VM.db.requests[reqID] = req
+    VM.Comms:BroadcastRequest(req)
+    self:SetOfferStatus(o, "DELIVERED", { payoutReq = reqID })
+    VM:Print(string.format("Payout of %s to %s added to Requests: Withdraw it at the Guild Bank, then send it by mail or trade.",
+        VM:FormatMoney(amount), o.member))
+    if VM.Minimap and VM.Minimap.UpdateBadge then VM.Minimap:UpdateBadge() end
+    self:Refresh()
+    return req
+end
+
+-- Keep offers in step with their payout request (fulfilled -> DONE, cancelled -> back to awaiting payout)
+function Needs:ReconcilePayouts()
+    if not VM:IsOfficer() then return end
+    local db = DB()
+    if not db then return end
+    for _, o in pairs(db.needOffers) do
+        if o.status == "DELIVERED" and o.payoutReq and o.payoutReq ~= "" then
+            local req = VM.db.requests[o.payoutReq]
+            if req and req.status == "FULFILLED" then
+                self:SetOfferStatus(o, "DONE")
+            elseif req and (req.status == "REJECTED" or req.status == "WRITTEN_OFF") then
+                self:SetOfferStatus(o, "DELIVERED", { payoutReq = "" })
+            end
+        end
+    end
+end
+
+function Needs:OnRequestCompleted(req)
+    if req and req.priceMode == "NEED_PAYOUT" then self:ReconcilePayouts() end
+end
+
+-- Officers: match Guild Bank deposits to open offers (same main, same item, after the offer)
+function Needs:MatchDeposits()
+    if not VM:IsOfficer() then return 0 end
+    local db = DB()
+    if not db then return 0 end
+    local used = {}
+    for _, o in pairs(db.needOffers) do
+        if o.depositTx and o.depositTx ~= "" then used[o.depositTx] = true end
+    end
+    local offers = {}
+    for _, o in pairs(db.needOffers) do
+        if OFFER_OPEN[o.status] and db.needs[o.needId] then table.insert(offers, o) end
+    end
+    table.sort(offers, function(a, b) return (a.createdAt or 0) < (b.createdAt or 0) end)
+    local matched = 0
+    for _, o in ipairs(offers) do
+        local need = db.needs[o.needId]
+        local main = VM:GetMainFor(o.member)
+        local best
+        for id, tx in pairs(VM.db.ledger or {}) do
+            if not used[id] and tx.type == "IN" and not tx.deleted and not tx.pairId
+                and tonumber(tx.itemID) == need.itemID
+                and (tx.source == "BANK_LOG" or tx.source == "FFA_SCAN")
+                and (tonumber(tx.timestamp) or 0) >= (tonumber(o.createdAt) or 0) - 300
+                and VM:GetMainFor(tx.player) == main then
+                if not best or (tx.timestamp or 0) < (best.timestamp or 0) then best = tx end
+            end
+        end
+        if best then
+            used[best.id] = true
+            local delivered = math.min(tonumber(best.count) or 0, tonumber(o.count) or 0)
+            local unit = tonumber(o.unitPrice) or 0
+            if unit <= 0 then unit = VM:GetItemAHPrice(need.itemID) or tonumber(best.unitPriceAtTime) or 0 end
+            local payout = self:CalcPayout(need, unit, delivered)
+            if payout > 0 then
+                self:SetOfferStatus(o, "DELIVERED", { delivered = delivered, depositTx = best.id, unitPrice = unit, payout = payout })
+                VM:Print(string.format("%s delivered %dx %s for a guild need: payout %s is due (Guild Needs).",
+                    o.member, delivered, self:GetItemLabel(need), VM:FormatMoney(payout)))
+            else
+                self:SetOfferStatus(o, "DONE", { delivered = delivered, depositTx = best.id, unitPrice = unit, payout = 0 })
+            end
+            matched = matched + 1
+        end
+    end
+    return matched
+end
+
+function Needs:AfterScan()
+    self:InvalidateCaches()
+    local ok, err = pcall(function()
+        self:MatchDeposits()
+        self:ReconcilePayouts()
+    end)
+    if not ok then VM:LogDebug("Needs:AfterScan failed: " .. tostring(err)) end
+end
+
+function Needs:Prune()
+    local db = DB()
+    if not db then return end
+    local cutoff = Now() - PRUNE_AFTER
+    for id, o in pairs(db.needOffers) do
+        if (o.status == "DONE" or o.status == "CANCELLED" or o.status == "DECLINED") and (o.updatedAt or 0) < cutoff then
+            db.needOffers[id] = nil
+        end
+    end
+    for id, n in pairs(db.needs) do
+        if (n.status == "DELETED" or n.status == "CLOSED") and (n.updatedAt or 0) < cutoff then
+            db.needs[id] = nil
+        end
+    end
+end
+
+function Needs:Wipe()
+    if not VM.db then return end
+    VM.db.needs = {}
+    VM.db.needOffers = {}
+end
+
+--------------------------------------------------------------------------------
+-- Sync
+--------------------------------------------------------------------------------
+local function Esc(s) return VM.Comms.EscapeStr(s) end
+local function Unesc(s) return VM.Comms.UnescapeStr(s) end
+
+function Needs:Broadcast(need)
+    if not VM.Comms or not need then return end
+    VM.Comms:SendRaw(string.format("NEED|%s|%d|%s|%d|%s|%d|%s|%d|%d|%s|%s|%d|%d|%s|%s",
+        Esc(need.id), tonumber(need.itemID) or 0, need.mode or "COUNT", tonumber(need.qty) or 0,
+        need.payMode or "DONATION", tonumber(need.payValue) or 0, need.category or "MEMBER",
+        tonumber(need.priority) or 2, math.floor(tonumber(need.expiresAt) or 0), need.status or "OPEN",
+        Esc(need.createdBy or ""), math.floor(tonumber(need.createdAt) or 0), math.floor(tonumber(need.updatedAt) or 0),
+        Esc((need.itemName or ""):sub(1, 40)), Esc((need.note or ""):sub(1, 60))))
+end
+
+function Needs:BroadcastOffer(o)
+    if not VM.Comms or not o then return end
+    VM.Comms:SendRaw(string.format("NOFFER|%s|%s|%s|%d|%d|%s|%d|%d|%s|%d|%d|%s|%s|%d|%s",
+        Esc(o.id), Esc(o.needId), Esc(o.member), tonumber(o.itemID) or 0, tonumber(o.count) or 0, o.status or "OFFERED",
+        math.floor(tonumber(o.createdAt) or 0), math.floor(tonumber(o.updatedAt) or 0), Esc(o.approvedBy or ""),
+        math.floor(tonumber(o.unitPrice) or 0), tonumber(o.delivered) or 0, Esc(o.depositTx or ""), Esc(o.payoutReq or ""),
+        math.floor(tonumber(o.payout) or 0), Esc(o.by or "")))
+end
+
+-- Several new needs arriving together are announced in one chat line
+local announceQueue = {}
+local function FlushAnnouncements()
+    local list = announceQueue
+    announceQueue = {}
+    if #list == 0 or not Needs:NotificationsEnabled() then return end
+    local parts = {}
+    for i, need in ipairs(list) do
+        if i > 3 then table.insert(parts, string.format("+%d more", #list - 3)) break end
+        local have = Needs:GetOwnCount(need.itemID)
+        local s = string.format("%dx %s (%s)", tonumber(need.qty) or 0, Needs:GetItemLabel(need), Needs:DescribePay(need))
+        if have > 0 then s = s .. string.format(" |cff44dd77- you have %d|r", have) end
+        table.insert(parts, s)
+    end
+    print(string.format("|cff00ccff[Vault Manager]|r |cffffd700Guild needs:|r %s. Open |cffffff00/vm|r > Guild Needs.", table.concat(parts, "; ")))
+end
+
+local function Announce(need)
+    table.insert(announceQueue, need)
+    if #announceQueue == 1 then
+        if C_Timer and C_Timer.After then C_Timer.After(3, FlushAnnouncements) else FlushAnnouncements() end
+    end
+end
+
+function Needs:OnMessage(cmd, parts, sender, fromOfficer)
+    local db = DB()
+    if not db then return end
+    local resetAt = tonumber(VM.db.epochAt) or 0
+    if cmd == "NEED" then
+        if not fromOfficer then return end
+        local need = {
+            id = Unesc(parts[2] or ""),
+            itemID = tonumber(parts[3]) or 0,
+            mode = parts[4] == "STOCK" and "STOCK" or "COUNT",
+            qty = tonumber(parts[5]) or 0,
+            payMode = parts[6] or "DONATION",
+            payValue = tonumber(parts[7]) or 0,
+            category = parts[8] == "RAID" and "RAID" or "MEMBER",
+            priority = tonumber(parts[9]) or 2,
+            expiresAt = tonumber(parts[10]) or 0,
+            status = parts[11] or "OPEN",
+            createdBy = Unesc(parts[12] or ""),
+            createdAt = tonumber(parts[13]) or 0,
+            updatedAt = tonumber(parts[14]) or 0,
+            itemName = Unesc(parts[15] or ""),
+            note = Unesc(parts[16] or ""),
+        }
+        if need.id == "" or need.itemID <= 0 then return end
+        if resetAt > 0 and need.createdAt > 0 and need.createdAt < resetAt then return end
+        local existing = db.needs[need.id]
+        if existing and need.updatedAt <= (existing.updatedAt or 0) then return end
+        db.needs[need.id] = need
+        if not existing and need.status == "OPEN" and (Now() - need.createdAt) < NEW_NOTICE_WINDOW then
+            Announce(need)
+        end
+        self:Refresh()
+    elseif cmd == "NOFFER" then
+        local o = {
+            id = Unesc(parts[2] or ""),
+            needId = Unesc(parts[3] or ""),
+            member = Unesc(parts[4] or ""),
+            itemID = tonumber(parts[5]) or 0,
+            count = tonumber(parts[6]) or 0,
+            status = parts[7] or "OFFERED",
+            createdAt = tonumber(parts[8]) or 0,
+            updatedAt = tonumber(parts[9]) or 0,
+            approvedBy = Unesc(parts[10] or ""),
+            unitPrice = tonumber(parts[11]) or 0,
+            delivered = tonumber(parts[12]) or 0,
+            depositTx = Unesc(parts[13] or ""),
+            payoutReq = Unesc(parts[14] or ""),
+            payout = tonumber(parts[15]) or 0,
+            by = Unesc(parts[16] or ""),
+        }
+        if o.id == "" or o.needId == "" then return end
+        if resetAt > 0 and o.createdAt > 0 and o.createdAt < resetAt then return end
+        local existing = db.needOffers[o.id]
+        if existing and o.updatedAt <= (existing.updatedAt or 0) then return end
+        if not fromOfficer then
+            -- Members create their own offers and cancel their own open ones
+            local own = VM:IsSameCharacter(o.member, sender)
+            local isNew = (not existing) and o.status == "OFFERED" and own
+            local isCancel = existing and own and VM:IsSameCharacter(existing.member, sender)
+                and OFFER_OPEN[existing.status] and o.status == "CANCELLED"
+            if not isNew and not isCancel then return end
+        end
+        db.needOffers[o.id] = o
+        local need = db.needs[o.needId]
+        if not existing and o.status == "OFFERED" and VM:IsOfficer() then
+            VM:Print(string.format("%s offers %dx %s for a guild need%s.", o.member, o.count,
+                need and self:GetItemLabel(need) or "items", (need and self:IsPaid(need)) and " (approve it in Guild Needs)" or ""))
+        elseif existing and existing.status ~= o.status and VM:IsSameCharacter(o.member, VM:GetPlayerName()) then
+            if o.status == "APPROVED" then
+                VM:Print(string.format("Your offer of %dx %s was approved: deposit the items in the Guild Bank.", o.count, need and self:GetItemLabel(need) or "items"))
+            elseif o.status == "DECLINED" then
+                VM:Print(string.format("Your offer of %dx %s was declined.", o.count, need and self:GetItemLabel(need) or "items"))
+            elseif o.status == "DONE" then
+                VM:Print(string.format("Thank you! Your %dx %s for the guild is booked%s.", tonumber(o.delivered) or o.count,
+                    need and self:GetItemLabel(need) or "items", (tonumber(o.payout) or 0) > 0 and (" (payout " .. VM:FormatMoney(o.payout) .. ")") or ""))
+            end
+        end
+        self:Refresh()
+    end
+end
+
+-- A peer said HELLO: send what changed since its newest need/offer (peers on 1.6.0+ only)
+local lastNeedSyncAt = -100
+function Needs:OnPeerHello(peerTs)
+    if peerTs == nil then return end
+    local mine = MaxTs()
+    if mine <= peerTs then return end
+    local delay = (VM:IsOfficer() and 1 or 3) + math.random() * 3
+    local function Send()
+        local nowGT = (GetTime and GetTime()) or 0
+        if (nowGT - lastNeedSyncAt) < 10 then return end
+        lastNeedSyncAt = nowGT
+        local db = DB()
+        if not db then return end
+        local sent = 0
+        for _, n in pairs(db.needs) do
+            if (n.updatedAt or 0) > peerTs and sent < 40 then self:Broadcast(n); sent = sent + 1 end
+        end
+        for _, o in pairs(db.needOffers) do
+            if (o.updatedAt or 0) > peerTs and sent < 80 then self:BroadcastOffer(o); sent = sent + 1 end
+        end
+    end
+    if C_Timer and C_Timer.After then C_Timer.After(delay, Send) else Send() end
+end
+
+-- Another peer just synced needs: skip our own copy of the same data
+function Needs:NoteNeedTraffic()
+    lastNeedSyncAt = (GetTime and GetTime()) or 0
+end
+
+--------------------------------------------------------------------------------
+-- Notifications, tooltip, events
+--------------------------------------------------------------------------------
+function Needs:LoginReminder()
+    if not self:NotificationsEnabled() then return end
+    local list = self:GetHelpable()
+    if #list == 0 then return end
+    local parts = {}
+    for i, h in ipairs(list) do
+        if i > 3 then table.insert(parts, string.format("+%d more", #list - 3)) break end
+        table.insert(parts, string.format("%s (you have %d)", self:GetItemLabel(h.need), h.have))
+    end
+    print(string.format("|cff00ccff[Vault Manager]|r |cffffd700You have items the guild needs:|r %s. Open |cffffff00/vm|r > Guild Needs.", table.concat(parts, ", ")))
+end
+
+local function AddTooltipLine(tooltip)
+    if not tooltip or not tooltip.GetItem then return end
+    local ok, _, link = pcall(tooltip.GetItem, tooltip)
+    if not ok then return end
+    local itemID = ItemIDFromLink(link)
+    if not itemID or not VM.db or VM.isUnguilded then return end
+    for _, need in pairs(VM.db.needs or {}) do
+        if need.itemID == itemID and Needs:IsActive(need) then
+            tooltip:AddLine(string.format("Guild needs %d more (%s)", Needs:GetRemaining(need), Needs:DescribePay(need)), 1, 0.84, 0)
+            return
+        end
+    end
+end
+
+function Needs:InstallTooltip()
+    if self.tooltipInstalled then return end
+    self.tooltipInstalled = true
+    if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item then
+        pcall(TooltipDataProcessor.AddTooltipPostCall, Enum.TooltipDataType.Item, function(tooltip)
+            if tooltip == GameTooltip or tooltip == ItemRefTooltip then AddTooltipLine(tooltip) end
+        end)
+    else
+        for _, tt in ipairs({ GameTooltip, ItemRefTooltip }) do
+            if tt and tt.HookScript then pcall(tt.HookScript, tt, "OnTooltipSetItem", AddTooltipLine) end
+        end
+    end
+end
+
+function Needs:Refresh()
+    self:InvalidateCaches()
+    if VM.Comms and VM.Comms.ScheduleUIRefresh then VM.Comms.ScheduleUIRefresh()
+    elseif VM.UI and VM.UI.RefreshAll then VM.UI:RefreshAll() end
+end
+
+function Needs:Init()
+    if self.frame then return end
+    local f = CreateFrame("Frame")
+    self.frame = f
+    local function SafeRegister(ev) pcall(f.RegisterEvent, f, ev) end
+    SafeRegister("BAG_UPDATE")
+    SafeRegister("BANKFRAME_OPENED")
+    SafeRegister("BANKFRAME_CLOSED")
+    SafeRegister("PLAYERBANKSLOTS_CHANGED")
+    local bagPending = false
+    f:SetScript("OnEvent", function(_, event)
+        if event == "BANKFRAME_OPENED" then
+            Needs.bankOpen = true
+            Needs:ScanOwnInventory(true)
+        elseif event == "BANKFRAME_CLOSED" then
+            Needs.bankOpen = false
+        elseif event == "PLAYERBANKSLOTS_CHANGED" then
+            if Needs.bankOpen then Needs:ScanOwnInventory(true) end
+        elseif event == "BAG_UPDATE" and not bagPending then
+            bagPending = true
+            local function Run()
+                bagPending = false
+                Needs:ScanOwnInventory(Needs.bankOpen)
+            end
+            if C_Timer and C_Timer.After then C_Timer.After(2, Run) else Run() end
+        end
+    end)
+    self:InstallTooltip()
+    self:Prune()
+    if C_Timer and C_Timer.After then
+        C_Timer.After(5, function() Needs:ScanOwnInventory(false) end)
+        C_Timer.After(25, function() Needs:LoginReminder() end)
+    end
+end

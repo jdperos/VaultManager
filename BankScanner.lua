@@ -762,6 +762,9 @@ function Scanner:RunFullScanPass(isFinal)
         if not okP then VM:LogDebug("AutoPairReturns error: " .. tostring(errP)) end
     end
 
+    -- Guild Needs: match deposits to members' offers
+    if VM.Needs and VM.Needs.AfterScan then VM.Needs:AfterScan() end
+
     self.scanState = "COMPLETE"
     isScanning = false
     ignoreSlotEventsUntil = GetTime() + 0.6
@@ -1488,7 +1491,13 @@ function Scanner:ScanMoneyLogs()
                 end
 
                 if matchedGoldReq then
-                    local tx = VM.Ledger:RecordGoldWithdrawal("GUILD", entry.copper, "GOLD_REQUEST", entry.computedTimestamp, entry.normName, "GUILD", matchedGoldReq.reason, matchedGoldReq.guildCategory or "RAID")
+                    local tx
+                    if matchedGoldReq.priceMode == "NEED_PAYOUT" then
+                        -- Guild Needs payout: charged to the member who was paid (not a guild expense)
+                        tx = VM.Ledger:RecordNeedPayout(matchedGoldReq, entry.normName, entry.computedTimestamp)
+                    else
+                        tx = VM.Ledger:RecordGoldWithdrawal("GUILD", entry.copper, "GOLD_REQUEST", entry.computedTimestamp, entry.normName, "GUILD", matchedGoldReq.reason, matchedGoldReq.guildCategory or "RAID")
+                    end
                     if tx then
                         tx.isFFA = false
                         tx.timestamp = entry.computedTimestamp
