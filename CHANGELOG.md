@@ -10,6 +10,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 - Guild Needs payouts are rounded to the nearest whole gold (at least 1g), like member prices.
 
 ### Fixed
+- Vault Manager no longer pops up on its own away from the Guild Bank (for example when another member uses the bank). It only opens automatically when you open the Guild Bank yourself.
 - A member who deposits items for a paid guild need without pressing Offer now gets paid too: officers see who delivered how many and the payout that is due. A need never pays for more items than it asked for.
 
 ## [1.6.0] - 2026-12-01

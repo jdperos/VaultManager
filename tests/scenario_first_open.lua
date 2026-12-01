@@ -18,12 +18,17 @@ M.fire("GUILDBANKBAGSLOTS_CHANGED")
 M.advance(4)
 check("first bank visit after login auto-opens VM", f:IsShown())
 
--- Session already open from slot events, then the bank window appears: still exactly one auto-open
+-- Session opened by log events (e.g. another member at the bank): no pop-up until the bank window shows,
+-- then exactly one auto-open per session
 VM.UI:Toggle(); M.advance(0.5)          -- player closes VM
 VM.BankScanner:SetBankOpen(false, "test"); M.advance(1)
 VM.UI.userClosedAt = 0
-M.fire("GUILDBANKLOG_UPDATE"); M.advance(4)   -- session opens (auto-open #1)
-VM.UI:Toggle(); M.advance(0.5)                -- player closes it again
-GuildBankFrame:Show(); M.advance(4)           -- frame shows in the same session
+GuildBankFrame:Hide()
+M.fire("GUILDBANKLOG_UPDATE"); M.advance(4)
+check("log update alone does not pop VM up", not f:IsShown() and VM.BankScanner:IsBankOpen())
+GuildBankFrame:Show(); M.advance(4)           -- the player opens the bank window
+check("bank window in that session auto-opens VM", f:IsShown())
+VM.UI:Toggle(); M.advance(0.5)                -- player closes it
+VM.BankScanner:MarkBankActivity("frame-show", false); M.advance(4)   -- the window shows again in the same session
 check("no second pop-up in the same session after the player closed it", not f:IsShown())
 M.dumpErrors()

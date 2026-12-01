@@ -386,8 +386,12 @@ function Scanner:MarkBankActivity(reason, quiet)
     end
     self.lastBankActivityAt = now
     if not self.isBankOpen then
-        self:SetBankOpen(true, reason)
-    elseif reason == "frame-show" and self.autoOpenSessionId ~= self.sessionId then
+        -- Slot/log updates can also arrive away from the bank (e.g. when another member uses it): they
+        -- start a session for scanning, but only the bank window itself (or an open event) pops VM up
+        local fromWindow = (reason == "frame-show" or reason == "GUILDBANKFRAME_OPENED" or reason == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW")
+        self:SetBankOpen(true, reason, not fromWindow)
+    elseif (reason == "frame-show" or reason == "GUILDBANKFRAME_OPENED" or reason == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW")
+        and self.autoOpenSessionId ~= self.sessionId then
         -- The bank window really appeared in a session that had not auto-opened yet
         self:ScheduleAutoOpen()
     end
@@ -413,7 +417,7 @@ function Scanner:ScheduleAutoOpen()
     end
 end
 
-function Scanner:SetBankOpen(open, reason)
+function Scanner:SetBankOpen(open, reason, noAutoOpen)
     if open then
         if self.isBankOpen then return end
         self.isBankOpen = true
@@ -432,6 +436,8 @@ function Scanner:SetBankOpen(open, reason)
         self.sessionId = (self.sessionId or 0) + 1
         if suppressAuto then
             VM:LogDebug("AutoOpen: suppressed (recent idle close)")
+        elseif noAutoOpen then
+            VM:LogDebug("AutoOpen: waiting for the Guild Bank window (session from " .. tostring(reason) .. ")")
         else
             self:ScheduleAutoOpen()
         end
