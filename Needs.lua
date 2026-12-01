@@ -42,8 +42,9 @@ local function ItemIDFromLink(link)
     return tonumber(link:match("item:(%d+)"))
 end
 
+-- Short ids keep the sync messages small (they must fit in 255 bytes with the guild name)
 local function NewID(prefix)
-    return string.format("%s_%s_%d_%d", prefix, (VM:GetPlayerName() or "x"):gsub("%s", ""), Now(), math.random(1000, 9999))
+    return string.format("%s%d%04d", prefix, Now(), math.random(0, 9999))
 end
 
 --------------------------------------------------------------------------------
@@ -149,6 +150,20 @@ end
 
 -- Deposits of an item since a time (not deleted, not paired with a withdrawal)
 local depositCache = { at = -1, map = {} }
+-- A Guild Bank deposit of the item that adds to the bank since `since`. A deposit paired with a
+-- withdrawal (a return) only counts when that withdrawal happened before `since`: items borrowed long
+-- ago and given back now still fill a need, a take-and-return during the need does not.
+local function IsNeedDeposit(tx, itemID, since)
+    if tx.type ~= "IN" or tx.deleted or tonumber(tx.itemID) ~= itemID then return false end
+    if tx.source ~= "BANK_LOG" and tx.source ~= "FFA_SCAN" then return false end
+    if (tonumber(tx.timestamp) or 0) < since then return false end
+    if tx.voided then
+        local partner = tx.pairId and VM.db.ledger[tx.pairId]
+        if partner and (tonumber(partner.timestamp) or 0) >= since then return false end
+    end
+    return true
+end
+
 function Needs:GetDepositedSince(itemID, since)
     local nowGT = (GetTime and GetTime()) or 0
     if depositCache.at ~= nowGT then depositCache = { at = nowGT, map = {} } end
@@ -156,8 +171,7 @@ function Needs:GetDepositedSince(itemID, since)
     if depositCache.map[key] then return depositCache.map[key] end
     local n = 0
     for _, tx in pairs((VM.db and VM.db.ledger) or {}) do
-        if tx.type == "IN" and not tx.deleted and not tx.pairId and tonumber(tx.itemID) == itemID
-            and (tx.source == "BANK_LOG" or tx.source == "FFA_SCAN") and (tonumber(tx.timestamp) or 0) >= since then
+        if IsNeedDeposit(tx, itemID, since) then
             n = n + (tonumber(tx.count) or 0)
         end
     end
@@ -591,6 +605,13 @@ end
 function Needs:CloseNeed(needId) self:UpdateNeed(needId, { status = "CLOSED" }) end
 function Needs:ReopenNeed(needId) self:UpdateNeed(needId, { status = "OPEN" }) end
 function Needs:DeleteNeed(needId)
+    -- Delivered items waiting for a payout would disappear from view: settle them first
+    for _, o in ipairs(self:GetOffersFor(needId)) do
+        if o.status == "DELIVERED" then
+            VM:Print("|cffff4444Pay or keep the delivered offers of this need before deleting it.|r")
+            return false
+        end
+    end
     self:UpdateNeed(needId, { status = "DELETED" })
     -- Open offers of a deleted need are cancelled
     for _, o in ipairs(self:GetOffersFor(needId)) do
@@ -616,6 +637,10 @@ function Needs:CreateOffer(needId, count)
     count = math.floor(tonumber(count) or 0)
     if count <= 0 then return nil, "Enter how many you want to give." end
     if self:GetMyOpenOffer(needId) then return nil, "You already offered items for this need." end
+    local remaining = self:GetRemaining(need)
+    if remaining > 0 and count > remaining then
+        return nil, string.format("The guild only needs %d more.", remaining)
+    end
     local now = Now()
     local me = VM:CanonicalActor(VM:GetPlayerName())
     local offer = {
@@ -758,7 +783,7 @@ function Needs:MatchDeposits()
     if not db then return 0 end
     local used = {}
     for _, o in pairs(db.needOffers) do
-        if o.depositTx and o.depositTx ~= "" then used[o.depositTx] = true end
+        for id in tostring(o.depositTx or ""):gmatch("[^,]+") do used[id] = true end
     end
     local offers = {}
     for _, o in pairs(db.needOffers) do
@@ -769,28 +794,34 @@ function Needs:MatchDeposits()
     for _, o in ipairs(offers) do
         local need = db.needs[o.needId]
         local main = VM:GetMainFor(o.member)
-        local best
+        local since = (tonumber(o.createdAt) or 0) - 300
+        -- The member's deposits since the offer (oldest first, up to 3, until the offered amount)
+        local cands = {}
         for id, tx in pairs(VM.db.ledger or {}) do
-            if not used[id] and tx.type == "IN" and not tx.deleted and not tx.pairId
-                and tonumber(tx.itemID) == need.itemID
-                and (tx.source == "BANK_LOG" or tx.source == "FFA_SCAN")
-                and (tonumber(tx.timestamp) or 0) >= (tonumber(o.createdAt) or 0) - 300
-                and VM:GetMainFor(tx.player) == main then
-                if not best or (tx.timestamp or 0) < (best.timestamp or 0) then best = tx end
+            if not used[id] and IsNeedDeposit(tx, need.itemID, since) and VM:GetMainFor(tx.player) == main then
+                table.insert(cands, tx)
             end
         end
-        if best then
-            used[best.id] = true
-            local delivered = math.min(tonumber(best.count) or 0, tonumber(o.count) or 0)
+        table.sort(cands, function(a, b) return (a.timestamp or 0) < (b.timestamp or 0) end)
+        local ids, got, first = {}, 0, cands[1]
+        for _, tx in ipairs(cands) do
+            if got >= (tonumber(o.count) or 0) or #ids >= 3 then break end
+            table.insert(ids, tx.id)
+            used[tx.id] = true
+            got = got + (tonumber(tx.count) or 0)
+        end
+        if first then
+            local delivered = math.min(got, tonumber(o.count) or 0)
+            local depositTx = table.concat(ids, ",")
             local unit = tonumber(o.unitPrice) or 0
-            if unit <= 0 then unit = VM:GetItemAHPrice(need.itemID) or tonumber(best.unitPriceAtTime) or 0 end
+            if unit <= 0 then unit = VM:GetItemAHPrice(need.itemID) or tonumber(first.unitPriceAtTime) or 0 end
             local payout = self:CalcPayout(need, unit, delivered)
             if payout > 0 then
-                self:SetOfferStatus(o, "DELIVERED", { delivered = delivered, depositTx = best.id, unitPrice = unit, payout = payout })
+                self:SetOfferStatus(o, "DELIVERED", { delivered = delivered, depositTx = depositTx, unitPrice = unit, payout = payout })
                 VM:Print(string.format("%s delivered %dx %s for a guild need: payout %s is due (Guild Needs).",
                     o.member, delivered, self:GetItemLabel(need), VM:FormatMoney(payout)))
             else
-                self:SetOfferStatus(o, "DONE", { delivered = delivered, depositTx = best.id, unitPrice = unit, payout = 0 })
+                self:SetOfferStatus(o, "DONE", { delivered = delivered, depositTx = depositTx, unitPrice = unit, payout = 0 })
             end
             matched = matched + 1
         end
@@ -835,23 +866,47 @@ end
 local function Esc(s) return VM.Comms.EscapeStr(s) end
 local function Unesc(s) return VM.Comms.UnescapeStr(s) end
 
+-- Room left for a payload once the guild name is appended
+local function MaxPayload()
+    return 255 - 1 - #Esc(GetGuildInfo and GetGuildInfo("player") or "")
+end
+
 function Needs:Broadcast(need)
     if not VM.Comms or not need then return end
-    VM.Comms:SendRaw(string.format("NEED|%s|%d|%s|%d|%s|%d|%s|%d|%d|%s|%s|%d|%d|%s|%s",
-        Esc(need.id), tonumber(need.itemID) or 0, need.mode or "COUNT", tonumber(need.qty) or 0,
-        need.payMode or "DONATION", tonumber(need.payValue) or 0, need.category or "MEMBER",
-        tonumber(need.priority) or 2, math.floor(tonumber(need.expiresAt) or 0), need.status or "OPEN",
-        Esc(need.createdBy or ""), math.floor(tonumber(need.createdAt) or 0), math.floor(tonumber(need.updatedAt) or 0),
-        Esc((need.itemName or ""):sub(1, 40)), Esc((need.note or ""):sub(1, 60))))
+    local function Build(name, note)
+        return string.format("NEED|%s|%d|%s|%d|%s|%d|%s|%d|%d|%s|%s|%d|%d|%s|%s",
+            Esc(need.id), tonumber(need.itemID) or 0, need.mode or "COUNT", tonumber(need.qty) or 0,
+            need.payMode or "DONATION", tonumber(need.payValue) or 0, need.category or "MEMBER",
+            tonumber(need.priority) or 2, math.floor(tonumber(need.expiresAt) or 0), need.status or "OPEN",
+            Esc(need.createdBy or ""), math.floor(tonumber(need.createdAt) or 0), math.floor(tonumber(need.updatedAt) or 0),
+            Esc(name), Esc(note))
+    end
+    local name, note = (need.itemName or ""):sub(1, 40), (need.note or ""):sub(1, 60)
+    local payload, maxLen = Build(name, note), MaxPayload()
+    -- Too long: shorten the note, then the item name (receivers look the name up themselves)
+    while #payload > maxLen and #note > 0 do
+        note = note:sub(1, math.max(0, #note - (#payload - maxLen) - 1))
+        payload = Build(name, note)
+    end
+    if #payload > maxLen then payload = Build("", note) end
+    VM.Comms:SendRaw(payload)
 end
 
 function Needs:BroadcastOffer(o)
     if not VM.Comms or not o then return end
-    VM.Comms:SendRaw(string.format("NOFFER|%s|%s|%s|%d|%d|%s|%d|%d|%s|%d|%d|%s|%s|%d|%s",
-        Esc(o.id), Esc(o.needId), Esc(o.member), tonumber(o.itemID) or 0, tonumber(o.count) or 0, o.status or "OFFERED",
-        math.floor(tonumber(o.createdAt) or 0), math.floor(tonumber(o.updatedAt) or 0), Esc(o.approvedBy or ""),
-        math.floor(tonumber(o.unitPrice) or 0), tonumber(o.delivered) or 0, Esc(o.depositTx or ""), Esc(o.payoutReq or ""),
-        math.floor(tonumber(o.payout) or 0), Esc(o.by or "")))
+    local function Build(depositTx, by)
+        return string.format("NOFFER|%s|%s|%s|%d|%d|%s|%d|%d|%s|%d|%d|%s|%s|%d|%s",
+            Esc(o.id), Esc(o.needId), Esc(o.member), tonumber(o.itemID) or 0, tonumber(o.count) or 0, o.status or "OFFERED",
+            math.floor(tonumber(o.createdAt) or 0), math.floor(tonumber(o.updatedAt) or 0), Esc(o.approvedBy or ""),
+            math.floor(tonumber(o.unitPrice) or 0), tonumber(o.delivered) or 0, Esc(depositTx), Esc(o.payoutReq or ""),
+            math.floor(tonumber(o.payout) or 0), Esc(by))
+    end
+    local maxLen = MaxPayload()
+    local payload = Build(o.depositTx or "", o.by or "")
+    -- Too long: leave out who changed it last, then keep only the first deposit id
+    if #payload > maxLen then payload = Build(o.depositTx or "", "") end
+    if #payload > maxLen then payload = Build((tostring(o.depositTx or "")):match("^[^,]*") or "", "") end
+    VM.Comms:SendRaw(payload)
 end
 
 -- Several new needs arriving together are announced in one chat line

@@ -9,7 +9,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 ### Added
 - **Guild Needs**: a new tab where officers list items the guild needs, either a fixed amount or a stock level to keep in the Guild Bank.
 - Members see which needed items they carry in their bags or bank, on all their characters in the guild. Bags and bank are only read on your own computer and are never shared.
-- Members offer items with one click and deposit them in the Guild Bank. Vault Manager links the deposit to the offer automatically.
+- Members offer items with one click, also items they still have to farm or craft, and deposit them in the Guild Bank in one or a few deposits. Vault Manager links the deposits to the offer automatically, also when the items were borrowed from the bank earlier.
 - Needs can be a donation (full value credited), a percentage of the AH price or a fixed price per item. A paid need pays the member that part in gold; the rest counts as their donation in the Ledger and Ranking.
 - Officers approve paid offers (locking the AH price) and pay out through the usual Requests workflow (Withdraw, then Mail or Trade).
 - Officers can edit a need (amount, payment, priority, expiry, note). A stock level that is met stays in the list and opens again when the Guild Bank runs low; filled fixed amounts move to Finished.

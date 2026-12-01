@@ -203,3 +203,48 @@ local second = picker.buttons[picker.sel].itemID
 kf.itemBox.__scripts.OnEnterPressed(kf.itemBox)
 check("Enter picks the selected item", second and kf.itemBox:GetText() == tostring(second) and not picker:IsShown())
 M.dumpErrors("keyboard")
+
+-- 16) Worst-case message sizes stay under the 255-byte addon limit
+M.playerRank = 1; M.playerName = "Thallock"
+M.sent = {}
+local big = Needs:CreateNeed({ itemID = 14047, qty = 99999, payMode = "FIXED", payValue = 99990000, note = string.rep("x", 60), itemName = string.rep("N", 40), expiresAt = time() + 86400 * 30 })
+local bo = { id = "NOFF_Thallockdotcomxx_1764500000_1234", needId = big.id, member = "Mangotidecaller Longname", itemID = 14047, count = 99999,
+    status = "DELIVERED", createdAt = time(), updatedAt = time(), approvedBy = "Thallock Dotcomlongname", unitPrice = 9999999, delivered = 99999,
+    depositTx = "IN_1764500000_12345,IN_1764500001_12346,IN_1764500002_12347", payoutReq = "REQ_GOLD_Thallockdotcomxx_1764500000_1234", payout = 999999999, by = "Thallock Dotcomlongname" }
+Needs:BroadcastOffer(bo)
+M.advance(5)
+local needMsg, offMsg = sentMatching("^NEED|"), sentMatching("^NOFFER|")
+check("long need fits (" .. (needMsg and #needMsg or 0) .. " bytes)", needMsg ~= nil and #needMsg <= 255)
+check("long offer fits (" .. (offMsg and #offMsg or 0) .. " bytes)", offMsg ~= nil and #offMsg <= 255)
+M.dumpErrors("sizes")
+
+-- 17) Split deposits are summed; items borrowed before the offer and given back count; deleting with a payout due is blocked
+local tnow = time()
+local sn = Needs:CreateNeed({ itemID = 12363, qty = 30 })
+M.playerRank = 3; M.playerName = "Mango"
+local so = Needs:CreateOffer(sn.id, 12)
+
+M.playerRank = 1; M.playerName = "Thallock"
+VM.db.ledger.D1 = { id = "D1", type = "IN", player = "Mango Tidecaller", itemID = 12363, count = 5, timestamp = tnow + 10, updatedAt = tnow, source = "BANK_LOG" }
+VM.db.ledger.D2 = { id = "D2", type = "IN", player = "Mango Tidecaller", itemID = 12363, count = 7, timestamp = tnow + 20, updatedAt = tnow, source = "BANK_LOG" }
+Needs:InvalidateCaches(); Needs:MatchDeposits()
+check("two deposits summed for one offer", so.status == "DONE" and so.delivered == 12 and so.depositTx:find("D1") and so.depositTx:find("D2"))
+local rn = Needs:CreateNeed({ itemID = 4625, qty = 5 })
+M.playerRank = 3; M.playerName = "Mango"
+local ro = Needs:CreateOffer(rn.id, 5)
+M.playerRank = 1; M.playerName = "Thallock"
+VM.db.ledger.W0 = { id = "W0", type = "OUT", player = "Mango Tidecaller", itemID = 4625, count = 5, timestamp = tnow - 86400, updatedAt = tnow, source = "BANK_LOG", voided = true, pairId = "D3" }
+VM.db.ledger.D3 = { id = "D3", type = "IN", player = "Mango Tidecaller", itemID = 4625, count = 5, timestamp = tnow + 30, updatedAt = tnow, source = "BANK_LOG", voided = true, pairId = "W0" }
+Needs:InvalidateCaches(); Needs:MatchDeposits()
+check("items borrowed before the offer and returned fill it", ro.status == "DONE" and ro.depositTx == "D3")
+local pn = Needs:CreateNeed({ itemID = 17058, qty = 5, payMode = "PERCENT", payValue = 50 })
+M.playerRank = 3; M.playerName = "Mango"
+local po = Needs:CreateOffer(pn.id, 5)
+check("offer above what is still needed is refused", select(2, Needs:CreateOffer(pn.id, 50)) ~= nil)
+M.playerRank = 1; M.playerName = "Thallock"
+VM.db.ledger.D4 = { id = "D4", type = "IN", player = "Mango Tidecaller", itemID = 17058, count = 5, timestamp = tnow + 40, updatedAt = tnow, source = "BANK_LOG", unitPriceAtTime = 2000 }
+Needs:InvalidateCaches(); Needs:MatchDeposits()
+check("paid offer delivered", po.status == "DELIVERED")
+Needs:DeleteNeed(pn.id)
+check("need with a payout due cannot be deleted", pn.status == "OPEN")
+M.dumpErrors("matching")

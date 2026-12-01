@@ -91,7 +91,7 @@ UI.TAB_HELP.NEEDS = {
     body = "|cff26a6f2Everyone|r\n" ..
         "• Officers list items the guild needs. Items you carry in your bags or bank (on your characters in this guild) are shown at the top.\n" ..
         "• Your bags and bank are only read on your own computer and are never sent to anyone. Only an offer you make is shared.\n" ..
-        "• |cff26a6f2Offer|r tells the officers how many you will give. Then deposit the items in the Guild Bank: Vault Manager links the deposit to your offer.\n" ..
+        "• |cff26a6f2Offer|r tells the officers how many you will give, also for items you still have to farm or craft. Then deposit them in the Guild Bank (in one or a few deposits): Vault Manager links them to your offer.\n" ..
         "• Donation: you are credited with the full AH value. A paid need (e.g. 50% of AH) pays you that part in gold; the rest counts as your donation.\n" ..
         "• Item tooltips show when the guild needs an item. Notices can be turned off in Settings.\n\n" ..
         "|cffffaa00Officers|r\n" ..
@@ -269,6 +269,9 @@ function UI:RefreshNeeds()
         local act = Needs:GetOfficerActionCount()
         if act > 0 then summary = summary .. string.format("  ·  |cffffaa00%d offer%s need you|r", act, act == 1 and "" or "s") end
     end
+    if not isOfficer and openCount > 0 then
+        summary = summary .. "  ·  |cff999999Offer, then deposit in the Guild Bank|r"
+    end
     needsPanel.summary:SetText(summary)
 
     local me = VM:GetPlayerName()
@@ -358,11 +361,14 @@ function UI:RefreshNeeds()
             end
         end
         if not myOffer and state == "OPEN" then
-            table.insert(defs, 1, { label = "Offer", width = 56, color = THEME.green, enabled = have > 0,
-                tip = have > 0 and "Tell the officers how many you will give." or "You do not have this item on your characters in this guild.",
+            -- Members can also offer items they are going to farm or craft
+            table.insert(defs, 1, { label = "Offer", width = 56, color = THEME.green,
+                tip = have > 0 and "Tell the officers how many you will give, then deposit them in the Guild Bank."
+                    or "You carry none right now. You can still offer items you will farm or craft, and deposit them later.",
                 action = function()
-                    local maxGive = math.min(have, remaining)
-                    local line = string.format("You have %d, the guild needs %d. (%s)", have, remaining, pay)
+                    local maxGive = (have > 0) and math.min(have, remaining) or remaining
+                    local line = (have > 0) and string.format("You have %d, the guild needs %d. (%s)", have, remaining, pay)
+                        or string.format("You carry none right now; the guild needs %d. (%s)", remaining, pay)
                     local dlg = StaticPopup_Show and StaticPopup_Show("VAULTMANAGER_NEED_OFFER", need.itemName or "items", line)
                     if dlg then dlg.data = { needId = need.id, default = maxGive } end
                 end })
@@ -395,7 +401,10 @@ function UI:RefreshNeeds()
                     table.insert(odefs, { label = "Approve", width = 60, color = THEME.green, tip = "Locks today's AH price for the payout.", action = function() Needs:ApproveOffer(o.id) end })
                     table.insert(odefs, { label = "Decline", width = 56, color = THEME.red, action = function() Needs:DeclineOffer(o.id) end })
                 elseif isOfficer and o.status == "DELIVERED" and (not o.payoutReq or o.payoutReq == "") then
-                    table.insert(odefs, { label = "Pay", width = 48, color = THEME.green, tip = "Adds the payout to Requests: Withdraw the gold at the Guild Bank, then send it by mail or trade.", action = function() Needs:CreatePayout(o.id) end })
+                    table.insert(odefs, { label = "Pay", width = 48, color = THEME.green, tip = "Adds the payout to Requests: Withdraw the gold at the Guild Bank, then send it by mail or trade.", action = function()
+                        -- The payout continues in Requests (Withdraw, then Mail or Trade): go there
+                        if Needs:CreatePayout(o.id) then UI:SelectTab(2) end
+                    end })
                     table.insert(odefs, { label = "Keep", width = 48, color = THEME.border, tip = "No payment: the member keeps the full value as donation.", action = function() Needs:KeepAsDonation(o.id) end })
                 elseif (mine or isOfficer) and (o.status == "OFFERED" or o.status == "APPROVED") then
                     table.insert(odefs, { label = "Cancel", width = 56, color = THEME.red, action = function() Needs:CancelOffer(o.id) end })
