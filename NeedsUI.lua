@@ -442,6 +442,45 @@ end
 local pickerFrame
 local function HidePicker() if pickerFrame then pickerFrame:Hide() end end
 
+local ROW_STEP = 21
+-- Keyboard selection in the list (arrow keys / Enter)
+local function HighlightPicker()
+    local p = pickerFrame
+    if not p then return end
+    for i, b in ipairs(p.buttons) do
+        local c = (i == p.sel) and THEME.rowHover or THEME.rowOdd
+        b:SetBackdropColor(c[1], c[2], c[3], c[4] or 1)
+    end
+    if p.sel and p.sf then
+        local top, view = (p.sel - 1) * ROW_STEP, p.sf:GetHeight() or 200
+        local cur = p.sf:GetVerticalScroll() or 0
+        if top < cur then
+            p.sf:SetVerticalScroll(top)
+        elseif top + ROW_STEP > cur + view then
+            p.sf:SetVerticalScroll(math.max(0, top + ROW_STEP - view))
+        end
+    end
+end
+
+local function MovePickerSelection(delta)
+    local p = pickerFrame
+    if not p or not p:IsShown() or (p.count or 0) == 0 then return false end
+    local sel = (p.sel or 0) + delta
+    if sel < 1 then sel = p.count elseif sel > p.count then sel = 1 end
+    p.sel = sel
+    HighlightPicker()
+    return true
+end
+
+local function ChoosePickerSelection()
+    local p = pickerFrame
+    if not p or not p:IsShown() or not p.sel then return false end
+    local b = p.buttons[p.sel]
+    if not b or not b:IsShown() then return false end
+    b:Click()
+    return true
+end
+
 local function ShowPicker(f, filter)
     if not pickerFrame then
         local p = CreateFrame("Frame", "VaultManagerNeedPicker", f, "BackdropTemplate")
@@ -458,7 +497,7 @@ local function ShowPicker(f, filter)
         local content = CreateFrame("Frame", nil, sf)
         content:SetSize(238, 1)
         sf:SetScrollChild(content)
-        p.content, p.buttons = content, {}
+        p.content, p.buttons, p.sf = content, {}, sf
         p:Hide()
     end
     local p = pickerFrame
@@ -478,27 +517,34 @@ local function ShowPicker(f, filter)
             b.label:SetPoint("LEFT", 23, 0)
             b.label:SetPoint("RIGHT", -4, 0)
             b.label:SetJustifyH("LEFT")
-            b:SetScript("OnEnter", function(selfBtn) selfBtn:SetBackdropColor(THEME.rowHover[1], THEME.rowHover[2], THEME.rowHover[3], 1) end)
-            b:SetScript("OnLeave", function(selfBtn) selfBtn:SetBackdropColor(THEME.rowOdd[1], THEME.rowOdd[2], THEME.rowOdd[3], THEME.rowOdd[4]) end)
+            b.index = i
+            b:SetScript("OnEnter", function(selfBtn) p.sel = selfBtn.index; HighlightPicker() end)
             b:SetScript("OnClick", function(selfBtn)
                 HidePicker()
                 f.itemBox:SetText(tostring(selfBtn.itemID))
-                f.itemBox:ClearFocus()
                 f:UpdatePreview()
+                if f.qtyBox then f.qtyBox:SetFocus() else f.itemBox:ClearFocus() end
             end)
             p.buttons[i] = b
         end
         b:ClearAllPoints()
-        b:SetPoint("TOPLEFT", 0, -(i - 1) * 21)
+        b:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_STEP)
         b.itemID = e.id
         local icon = Needs:GetItemIcon(e.id)
         b.icon:SetTexture(icon)
         b.label:SetText(e.have > 0 and string.format("%s |cff44dd77(you have %d)|r", e.name, e.have) or e.name)
         b:Show()
     end
-    p.content:SetHeight(#items * 21)
-    p:SetHeight(math.min(220, #items * 21 + 8))
+    p.count = #items
+    p.sel = 1
+    p.content:SetHeight(#items * ROW_STEP)
+    p:SetHeight(math.min(220, #items * ROW_STEP + 8))
+    -- Scroll bar only when the list is longer than the box
+    local bar = p.sf.ScrollBar or _G[(p.sf:GetName() or "") .. "ScrollBar"]
+    if bar and bar.SetShown then bar:SetShown(#items * ROW_STEP + 8 > 220) end
+    p.sf:SetVerticalScroll(0)
     p:Show()
+    HighlightPicker()
     return #items
 end
 
@@ -548,6 +594,29 @@ function UI:ShowNewNeed(editNeed)
             elseif userInput then
                 HidePicker()
             end
+        end)
+        -- Arrow keys move through the list, Enter picks, Escape closes the list
+        if f.itemBox.SetAltArrowKeyMode then pcall(f.itemBox.SetAltArrowKeyMode, f.itemBox, false) end
+        f.itemBox:SetScript("OnArrowPressed", function(_, key)
+            if key == "DOWN" then
+                if not (pickerFrame and pickerFrame:IsShown()) then
+                    local txt = strtrim(f.itemBox:GetText() or "")
+                    ShowPicker(f, (txt ~= "" and not tonumber(txt) and not txt:find("item:")) and txt or nil)
+                else
+                    MovePickerSelection(1)
+                end
+            elseif key == "UP" then
+                MovePickerSelection(-1)
+            end
+        end)
+        f.itemBox:SetScript("OnEnterPressed", function(selfBox)
+            if not ChoosePickerSelection() then selfBox:ClearFocus() end
+        end)
+        f.itemBox:SetScript("OnTabPressed", function()
+            if not ChoosePickerSelection() then f.qtyBox:SetFocus() end
+        end)
+        f.itemBox:SetScript("OnEscapePressed", function(selfBox)
+            if pickerFrame and pickerFrame:IsShown() then HidePicker() else selfBox:ClearFocus() end
         end)
         f.pickBtn = W.CreateModernButton(f, 60, 24, "Pick", THEME.accent)
         f.pickBtn:SetPoint("LEFT", f.itemBox, "RIGHT", 4, 0)

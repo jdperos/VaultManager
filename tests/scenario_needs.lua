@@ -187,3 +187,19 @@ local nf = _G["VaultManagerNewNeed"]
 nf.itemBox:SetText("Zzunknown Item"); nf:UpdatePreview()
 check("unknown name explains seen-before rule", (nf.itemHint:GetText() or ""):find("seen before") ~= nil)
 M.dumpErrors("hint")
+
+-- 15) Keyboard: typing opens suggestions, arrows move, Enter picks
+VM.UI:ShowNewNeed(); M.advance(1)
+local kf = _G["VaultManagerNewNeed"]
+kf.itemBox:SetText("r")
+local onText = kf.itemBox.__scripts.OnTextChanged
+kf.itemBox:SetText("ru"); onText(kf.itemBox, true)
+local picker = _G["VaultManagerNeedPicker"]
+check("typing opens the suggestion list with the first entry selected", picker and picker:IsShown() and picker.sel == 1)
+local arrow = kf.itemBox.__scripts.OnArrowPressed
+arrow(kf.itemBox, "DOWN")
+check("arrow down moves the selection", picker.sel == (picker.count > 1 and 2 or 1))
+local second = picker.buttons[picker.sel].itemID
+kf.itemBox.__scripts.OnEnterPressed(kf.itemBox)
+check("Enter picks the selected item", second and kf.itemBox:GetText() == tostring(second) and not picker:IsShown())
+M.dumpErrors("keyboard")
