@@ -4,7 +4,7 @@
 
 All notable changes to **Vault Manager** will be documented in this file.
 
-## [1.6.0] - Unreleased
+## [1.6.0] - 2026-12-01
 
 ### Added
 - **Guild Needs**: a new tab where officers list items the guild needs, either a fixed amount or a stock level to keep in the Guild Bank.
@@ -18,9 +18,7 @@ All notable changes to **Vault Manager** will be documented in this file.
 
 ### Changed
 - The tab bar has room for seven tabs; Guild Needs sits next to Requests.
-- Members on older versions do not see guild needs until they update.
-
-## [1.5.4] - Unreleased
+- Members on older versions do not see guild needs until they update. All officers should update before the guild uses paid needs, so payouts are booked on the member.
 
 ## [1.5.3] - 2026-11-30
 

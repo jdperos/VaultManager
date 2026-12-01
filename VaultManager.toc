@@ -2,7 +2,7 @@
 ## Title: Vault Manager
 ## Notes: Guild Bank inventory sharing, request queue, P2P sync, and main/alt value ledger.
 ## Author: Thallspring
-## Version: 1.5.3
+## Version: 1.6.0
 ## OptionalDeps: Auctionator
 ## SavedVariables: VaultManagerDB
 ## X-Curse-Project-ID: 1823514
