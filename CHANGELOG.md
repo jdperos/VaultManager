@@ -4,37 +4,26 @@
 
 All notable changes to **Vault Manager** will be documented in this file.
 
-## [1.6.1] - Unreleased
-
-### Changed
-- Guild Needs payouts are rounded to the nearest whole gold (at least 1g), like member prices.
-
-### Fixed
-- Vault Manager no longer pops up on its own away from the Guild Bank (for example when another member uses the bank). It only opens automatically when you open the Guild Bank yourself.
-- A member who deposits items for a paid guild need without pressing Offer now gets paid too: officers see who delivered how many and the payout that is due. A need never pays for more items than it asked for.
-
-## [1.6.0] - 2026-12-01
+## [1.6.1] - 2026-12-01
 
 ### Added
 - **Guild Needs**: a new tab where officers list items the guild needs, either a fixed amount or a stock level to keep in the Guild Bank.
 - Members see which needed items they carry in their bags or bank, on all their characters in the guild. Bags and bank are only read on your own computer and are never shared.
 - Members offer items with one click, also items they still have to farm or craft, and deposit them in the Guild Bank in one or a few deposits. Vault Manager links the deposits to the offer automatically, also when the items were borrowed from the bank earlier.
-- Needs can be a donation (full value credited), a percentage of the AH price or a fixed price per item. A paid need pays the member that part in gold; the rest counts as their donation in the Ledger and Ranking.
+- Needs can be a donation (full value credited), a percentage of the AH price or a fixed price per item. A paid need pays the member that part in gold, rounded to the nearest whole gold (at least 1g); the rest counts as their donation in the Ledger and Ranking.
 - Officers approve paid offers (locking the AH price) and pay out through the usual Requests workflow (Withdraw, then Mail or Trade).
 - Officers can edit a need (amount, payment, priority, expiry, note). A stock level that is met stays in the list and opens again when the Guild Bank runs low; filled fixed amounts move to Finished.
 - Items can be chosen by shift-click (also from chat links or the Auction House), by dragging them onto the item box, from a scrollable list, by typing a name and clicking a suggestion, or by item ID. Use the arrow keys and Enter to choose from the suggestions without the mouse. The list also offers items that are not in your bags or the bank, such as items from the Ledger and requests, and items looked up before.
+- A member who deposits items for a paid need without pressing Offer is paid too: officers see who delivered how many and the payout that is due. A need never pays for more items than it asked for.
 - Chat notices when officers add a need and at login when you carry something the guild needs, plus a line in item tooltips. The notices can be turned off in Settings.
 
 ### Changed
 - The tab bar has room for seven tabs; Guild Needs sits next to Requests.
 - Members on older versions do not see guild needs until they update. All officers should update before the guild uses paid needs, so payouts are booked on the member.
-
-## [1.5.3] - 2026-11-30
-
-### Changed
 - *Members & Versions* shows your data epoch and the epoch of members who missed a reset.
 
 ### Fixed
+- Vault Manager no longer pops up on its own away from the Guild Bank (for example when another member uses the bank). It only opens automatically when you open the Guild Bank yourself.
 - *Members & Versions* checks again about a minute after a missed reset was re-sent, so members who caught up are shown as up to date without reopening the window.
 - Your own characters no longer show up in *Members & Versions* as other members.
 - Officers can now re-send a missed guild reset even when the reset was made by an older version that did not record who approved it. Members who missed the reset now catch up when an officer is online, not only the Guild Master.
