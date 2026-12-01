@@ -9,7 +9,7 @@ local Needs = VM.Needs
 local function recv(msg, sender) M.fire("CHAT_MSG_ADDON", "VMGR_V1", msg .. "|Test Guild", "GUILD", sender) end
 local function sentMatching(pat) for _, m in ipairs(M.sent) do if m:find(pat) then return m end end end
 local realPrice = VM.GetItemAHPrice
-VM.GetItemAHPrice = function(self, id, link) if tonumber(id) == 14047 then return 2000 end return realPrice(self, id, link) end
+VM.GetItemAHPrice = function(self, id, link) if tonumber(id) == 14047 then return 20000 end return realPrice(self, id, link) end
 
 -- 1) Officer adds a paid need (50% of AH)
 M.sent = {}
@@ -40,31 +40,31 @@ check("second offer for the same need refused", select(2, Needs:CreateOffer(need
 M.playerRank = 1; M.playerName = "Thallock"
 check("officer sees an offer to approve", Needs:GetOfficerActionCount() == 1)
 Needs:ApproveOffer(offer.id)
-check("approved with locked price", offer.status == "APPROVED" and offer.unitPrice == 2000)
+check("approved with locked price", offer.status == "APPROVED" and offer.unitPrice == 20000)
 table.insert(M.bank.log[1], 1, { type = "deposit", name = "Mango", link = M.items[14047].link, count = 14 })
 M.bank.tabs[1][4] = { id = 14047, count = 14 }
 VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
-check("deposit matched, payout due (50% of 14 x 20s = 1.4g)", offer.status == "DELIVERED" and offer.delivered == 14 and offer.payout == 14000)
+check("deposit matched, payout due (50% of 14 x 2g = 14g)", offer.status == "DELIVERED" and offer.delivered == 14 and offer.payout == 140000)
 check("need progress counts the deposit", Needs:GetRemaining(need) == 16)
 
 -- 4) Pay: becomes an approved gold request to the member, booked on the member when completed
 local req = Needs:CreatePayout(offer.id)
-check("payout request created", req and req.status == "APPROVED" and req.priceMode == "NEED_PAYOUT" and req.goldAmount == 14000)
+check("payout request created", req and req.status == "APPROVED" and req.priceMode == "NEED_PAYOUT" and req.goldAmount == 140000)
 VM.Fulfillment:CompleteRequest(req.id, { method = "MAIL" })
 local payTx for _, tx in pairs(VM.db.ledger) do if tx.source == "NEED_PAYOUT" then payTx = tx end end
-check("payout booked as gold OUT on the member", payTx and payTx.player == "Mango Tidecaller" and payTx.type == "OUT" and payTx.unitPriceAtTime == 14000)
+check("payout booked as gold OUT on the member", payTx and payTx.player == "Mango Tidecaller" and payTx.type == "OUT" and payTx.unitPriceAtTime == 140000)
 check("offer done after payout", offer.status == "DONE")
 local groups = VM.Ledger:GetAggregatedByMain(false, "ALL")
 local g for _, gg in pairs(groups) do if gg.mainName == "Mango Tidecaller" then g = gg end end
 local net = g and ((g.totalInValue or 0) - (g.totalOutValue or 0)) or -1
-check("member credited with the unpaid 50% only", net == 14000)
+check("member credited with the unpaid 50% only", net == 140000)
 local guild for _, gg in pairs(groups) do if gg.mainName == "GUILD" then guild = gg end end
 check("payout is not a guild expense", not guild or (guild.totalOutValue or 0) == 0)
 
 -- 5) The officer's gold withdrawal for the payout is not booked again from the money log
-table.insert(M.bank.moneylog, 1, { type = "withdraw", name = "Thallock Dotcom", amount = 14000 })
+table.insert(M.bank.moneylog, 1, { type = "withdraw", name = "Thallock Dotcom", amount = 140000 })
 VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
-local dup = 0 for _, tx in pairs(VM.db.ledger) do if tx.source == "BANK_MONEY_LOG" and tx.unitPriceAtTime == 14000 and not tx.deleted then dup = dup + 1 end end
+local dup = 0 for _, tx in pairs(VM.db.ledger) do if tx.source == "BANK_MONEY_LOG" and tx.unitPriceAtTime == 140000 and not tx.deleted then dup = dup + 1 end end
 check("money log line matched to the payout", dup == 0)
 
 -- 6) Donation need: deposit without approval is credited in full, nothing to pay
@@ -248,3 +248,20 @@ check("paid offer delivered", po.status == "DELIVERED")
 Needs:DeleteNeed(pn.id)
 check("need with a payout due cannot be deleted", pn.status == "OPEN")
 M.dumpErrors("matching")
+
+-- 18) Paid need: a deposit without an offer creates the payout; rounding to whole gold
+local pd = Needs:CreateNeed({ itemID = 3356, qty = 200, payMode = "PERCENT", payValue = 100 })
+VM.db.ledger.P1 = { id = "P1", type = "IN", player = "Mango Tidecaller", itemID = 3356, count = 150, timestamp = time() + 50, updatedAt = time(), source = "BANK_LOG", unitPriceAtTime = 1230 }
+VM.db.ledger.P2 = { id = "P2", type = "IN", player = "Raidboss Lead", itemID = 3356, count = 80, timestamp = time() + 60, updatedAt = time(), source = "BANK_LOG", unitPriceAtTime = 1230 }
+local realP = VM.GetItemAHPrice
+VM.GetItemAHPrice = function(self, id, link) if tonumber(id) == 3356 then return 1230 end return realP(self, id, link) end
+Needs:InvalidateCaches(); Needs:MatchDeposits()
+local a1, a2 = VM.db.needOffers.NOFFAP1, VM.db.needOffers.NOFFAP2
+check("deposit without offer becomes a delivered offer with payout", a1 and a1.status == "DELIVERED" and a1.member == "Mango Tidecaller" and a1.delivered == 150)
+check("payout rounded to whole gold (150 x 12s30c = 18.45g -> 18g)", a1 and a1.payout == 180000)
+check("never pays more than the need asked for (50 of 80)", a2 and a2.delivered == 50 and a2.payout == 60000)
+Needs:InvalidateCaches(); Needs:MatchDeposits()
+local count = 0 for _, o in pairs(VM.db.needOffers) do if o.needId == pd.id then count = count + 1 end end
+check("matching again creates no second payout", count == 2)
+check("small payout is at least 1g", Needs:CalcPayout({ payMode = "PERCENT", payValue = 50 }, 300, 1) == 10000)
+M.dumpErrors("auto offers")

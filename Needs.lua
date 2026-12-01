@@ -215,13 +215,15 @@ end
 function Needs:CalcPayout(need, unitPrice, n)
     n = tonumber(n) or 0
     if n <= 0 or not need then return 0 end
+    local raw = 0
     if need.payMode == "PERCENT" then
-        local raw = (tonumber(unitPrice) or 0) * ((tonumber(need.payValue) or 0) / 100) * n
-        return math.floor((raw + 50) / 100) * 100
+        raw = (tonumber(unitPrice) or 0) * ((tonumber(need.payValue) or 0) / 100) * n
     elseif need.payMode == "FIXED" then
-        return math.floor((tonumber(need.payValue) or 0) * n)
+        raw = (tonumber(need.payValue) or 0) * n
     end
-    return 0
+    if raw <= 0 then return 0 end
+    -- Whole gold, like member prices: nearest gold, at least 1g
+    return math.max(10000, math.floor((raw + 5000) / 10000) * 10000)
 end
 
 function Needs:IsPaid(need)
@@ -826,7 +828,60 @@ function Needs:MatchDeposits()
             matched = matched + 1
         end
     end
+    matched = matched + self:AutoOfferDeposits(used)
     return matched
+end
+
+-- Paid needs: a member who deposits the item without offering first still gets paid. Each such deposit
+-- becomes a delivered offer with the payout due. The offer id comes from the deposit id, so several
+-- officers matching at the same time create the same offer (never a double payout).
+function Needs:AutoOfferDeposits(used)
+    local db = DB()
+    local made = 0
+    if not db then return 0 end
+    for _, need in pairs(db.needs) do
+        if need.status == "OPEN" and self:IsPaid(need) then
+            local since = tonumber(need.createdAt) or 0
+            -- Items already covered by this need's offers (COUNT needs never pay more than asked)
+            local covered = 0
+            for _, o in ipairs(self:GetOffersFor(need.id)) do
+                if o.status == "DELIVERED" or o.status == "DONE" then covered = covered + (tonumber(o.delivered) or 0) end
+            end
+            local cands = {}
+            for id, tx in pairs(VM.db.ledger or {}) do
+                if not used[id] and IsNeedDeposit(tx, need.itemID, since)
+                    and tx.player ~= "GUILD" and tx.player ~= "UNATTRIBUTED" and not db.needOffers["NOFFA" .. id] then
+                    table.insert(cands, tx)
+                end
+            end
+            table.sort(cands, function(a, b) return (a.timestamp or 0) < (b.timestamp or 0) end)
+            for _, tx in ipairs(cands) do
+                local room = (need.mode == "STOCK") and (tonumber(need.qty) or 0) or ((tonumber(need.qty) or 0) - covered)
+                if room <= 0 then break end
+                local n = math.min(tonumber(tx.count) or 0, room)
+                local unit = VM:GetItemAHPrice(need.itemID) or tonumber(tx.unitPriceAtTime) or 0
+                local payout = self:CalcPayout(need, unit, n)
+                if n > 0 and payout > 0 then
+                    local now = Now()
+                    local member = VM:CanonicalActor(tx.player)
+                    local o = {
+                        id = "NOFFA" .. tx.id, needId = need.id, member = member, itemID = need.itemID,
+                        count = n, status = "DELIVERED", createdAt = tonumber(tx.timestamp) or now, updatedAt = now,
+                        approvedBy = "", unitPrice = unit, delivered = n, depositTx = tx.id, payoutReq = "", payout = payout,
+                        by = VM:CanonicalActor(VM:GetPlayerName()),
+                    }
+                    db.needOffers[o.id] = o
+                    used[tx.id] = true
+                    covered = covered + n
+                    self:BroadcastOffer(o)
+                    VM:Print(string.format("%s deposited %dx %s for a guild need without an offer: payout %s is due (Guild Needs).",
+                        member, n, self:GetItemLabel(need), VM:FormatMoney(payout)))
+                    made = made + 1
+                end
+            end
+        end
+    end
+    return made
 end
 
 function Needs:AfterScan()
@@ -1000,6 +1055,9 @@ function Needs:OnMessage(cmd, parts, sender, fromOfficer)
         if not existing and o.status == "OFFERED" and VM:IsOfficer() then
             VM:Print(string.format("%s offers %dx %s for a guild need%s.", o.member, o.count,
                 need and self:GetItemLabel(need) or "items", (need and self:IsPaid(need)) and " (approve it in Guild Needs)" or ""))
+        elseif not existing and o.status == "DELIVERED" and VM:IsSameCharacter(o.member, VM:GetPlayerName()) then
+            VM:Print(string.format("Thank you! Your %dx %s for the guild is registered: an officer will pay you %s.",
+                tonumber(o.delivered) or o.count, need and self:GetItemLabel(need) or "items", VM:FormatMoney(o.payout)))
         elseif existing and existing.status ~= o.status and VM:IsSameCharacter(o.member, VM:GetPlayerName()) then
             if o.status == "APPROVED" then
                 VM:Print(string.format("Your offer of %dx %s was approved: deposit the items in the Guild Bank.", o.count, need and self:GetItemLabel(need) or "items"))
