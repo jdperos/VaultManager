@@ -4,7 +4,7 @@
 
 All notable changes to **Vault Manager** will be documented in this file.
 
-## [1.6.2] - Unreleased
+## [1.6.2] - 2026-12-03
 
 ### Fixed
 - The vault could be shown as empty for the whole guild after Guild Bank activity while the scanning player was not at the bank. Vault contents are now only scanned while the Guild Bank window is open; the next scan at the bank restores them.
