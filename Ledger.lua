@@ -643,6 +643,50 @@ function Ledger:GetPaymentCustody()
     return holders, byRequest
 end
 
+-- An officer who holds member payments deposited gold, but it was booked as an ordinary gold deposit
+-- (e.g. scanned by an older version or before the payment had synced). Convert such deposits made
+-- after the oldest held payment into transfers, so the money is not counted twice (member payment
+-- plus officer donation) and no longer shows as held.
+function Ledger:ReconcileHeldDeposits()
+    if not VM:IsOfficer() or not VM.db or not VM.db.ledger then return 0 end
+    local holders = self:GetPaymentCustody()
+    local changed = 0
+    for who, h in pairs(holders) do
+        local held = tonumber(h.held) or 0
+        if held > 0 then
+            local cands = {}
+            for _, tx in pairs(VM.db.ledger) do
+                if tx.source == "BANK_MONEY_LOG" and VM:NormalizeAction(tx.type) == "IN" and not tx.deleted and not tx.voided
+                    and (tonumber(tx.timestamp) or 0) >= (tonumber(h.oldestAt) or 0) - 60
+                    and VM:CanonicalActor(tx.rawSender or tx.player) == who then
+                    table.insert(cands, tx)
+                end
+            end
+            table.sort(cands, function(a, b) return (a.timestamp or 0) < (b.timestamp or 0) end)
+            for _, tx in ipairs(cands) do
+                if held <= 0 then break end
+                local deposit = (tonumber(tx.unitPriceAtTime) or 0) * (tonumber(tx.count) or 1)
+                local part = math.min(deposit, held)
+                if part > 0 then
+                    tx.source = "TRANSFER"
+                    tx.chargedUnitPrice = 0
+                    tx.chargedTotalPrice = part
+                    tx.note = string.format("Transfer of member payments (%s)", VM:FormatMoneyPlain(part))
+                    tx.updatedAt = math.max(time(), (tx.updatedAt or 0) + 1)
+                    VM.Comms:BroadcastTransaction(tx)
+                    held = held - part
+                    changed = changed + 1
+                end
+            end
+        end
+    end
+    if changed > 0 then
+        VM:LogDebug(string.format("ReconcileHeldDeposits: %d deposit(s) booked as transfer", changed))
+        if self.InvalidateRequestIndex then self:InvalidateRequestIndex() end
+    end
+    return changed
+end
+
 -- Refund: the member gave the item back and got their gold back. Booked as gold OUT on the member
 -- (cancels their payment); the refunding officer paid it out of the payments they hold.
 function Ledger:RecordRefund(req, amount, officerName)

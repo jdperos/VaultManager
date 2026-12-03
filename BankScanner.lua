@@ -392,6 +392,7 @@ function Scanner:MarkBankActivity(reason, quiet)
         self:SetBankOpen(true, reason, not fromWindow)
     elseif (reason == "frame-show" or reason == "GUILDBANKFRAME_OPENED" or reason == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW")
         and self.autoOpenSessionId ~= self.sessionId then
+        self.windowSeen = true
         -- The bank window really appeared in a session that had not auto-opened yet
         self:ScheduleAutoOpen()
     end
@@ -422,6 +423,8 @@ function Scanner:SetBankOpen(open, reason, noAutoOpen)
         if self.isBankOpen then return end
         self.isBankOpen = true
         self.bankOpenReason = reason
+        -- Only a session in which the bank window was really open may replace the vault contents
+        self.windowSeen = not noAutoOpen
         self.lastBankActivityAt = GetTime()
         VM:LogDebug("BankScanner: bank session OPEN (" .. tostring(reason) .. ")")
         lastObservedNumTabs = (GetNumGuildBankTabs and GetNumGuildBankTabs()) or 0
@@ -768,6 +771,12 @@ function Scanner:RunFullScanPass(isFinal)
         if not okP then VM:LogDebug("AutoPairReturns error: " .. tostring(errP)) end
     end
 
+    -- Gold deposits by officers who hold member payments are transfers of that money
+    if VM.Ledger and VM.Ledger.ReconcileHeldDeposits then
+        local okR, errR = pcall(function() return VM.Ledger:ReconcileHeldDeposits() end)
+        if not okR then VM:LogDebug("ReconcileHeldDeposits error: " .. tostring(errR)) end
+    end
+
     -- Guild Needs: match deposits to members' offers
     if VM.Needs and VM.Needs.AfterScan then VM.Needs:AfterScan() end
 
@@ -798,6 +807,12 @@ function Scanner:RunFullScanPass(isFinal)
 end
 
 function Scanner:ScanBank()
+    -- Away from the bank the client has no slot data: a scan would look like an empty vault and
+    -- overwrite everybody's copy. Item and money logs are still read.
+    if not (self.windowSeen or (GuildBankFrame and GuildBankFrame:IsShown())) then
+        VM:LogDebug("ScanBank skipped: the Guild Bank window was not open in this session")
+        return 0
+    end
     local numTabs = GB_API.GetNumTabs()
     if numTabs == 0 then return 0 end
 

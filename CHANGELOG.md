@@ -6,6 +6,10 @@ All notable changes to **Vault Manager** will be documented in this file.
 
 ## [1.6.2] - Unreleased
 
+### Fixed
+- The vault could be shown as empty for the whole guild after Guild Bank activity while the scanning player was not at the bank. Vault contents are now only scanned while the Guild Bank window is open; the next scan at the bank restores them.
+- Gold that an officer deposited from member payments could stay listed as "held by officers, not deposited" (and count twice in the Ledger) when the deposit was booked as an ordinary gold deposit. Such deposits are now booked as a transfer automatically.
+
 ## [1.6.1] - 2026-12-01
 
 ### Added
