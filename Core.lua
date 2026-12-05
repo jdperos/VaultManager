@@ -2,8 +2,15 @@ local ADDON_NAME, VM = ...
 _G.VaultManager = VM
 
 VM.PREFIX = "VMGR_V1"
-VM.VERSION = 6
+VM.VERSION = 9
+-- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
+VM.BUILD = nil
 VM.OFFICER_MAX_RANK_INDEX = 1
+-- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
+-- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
+VM.ADMIN_MAX_RANK_INDEX = 1
+-- Monthly compaction is paused until P2P ledger state is stable across clients (tombstone purge still runs)
+VM.COMPACTION_ENABLED = false
 VM.debugLog = {}
 VM.pendingTradePayments = {}
 
@@ -21,11 +28,15 @@ local DEFAULT_UI_PREFS = {
     rankingPriceMode = "live",
     hideOfficers = false,
     showLegacyRanking = true,
+    hideLegacyLedger = false,
     rankingPeriod = "ALL",
     rankingSortBy = "net",
     rankingSortDir = "desc",
     enableChatNotifications = true,
     notifyNewerVersion = true,
+    autoOpenAtBank = true,
+    memberWhispers = true,
+    autoFillNextMail = true,
 }
 
 function VM:Print(msg)
@@ -40,7 +51,7 @@ function VM:GetAddonVersion()
     local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
     local ver = getMeta and getMeta("VaultManager", "Version")
     if not ver or ver == "" then
-        ver = "1.4.2"
+        ver = "1.6.2"
     end
     ver = tostring(ver):gsub("^[vV]", ""):gsub("^%s*(.-)%s*$", "%1")
     return ver
@@ -71,6 +82,92 @@ function VM:CompareVersions(v1, v2)
     return 0
 end
 
+--------------------------------------------------------------------------------
+-- Performance probe (/vm perf): time spent in Vault Manager's heavy functions, and whether frame
+-- hitches happened while Vault Manager was busy.
+--------------------------------------------------------------------------------
+VM.perf = { stats = {}, depth = 0, frameMs = 0, lastFrameMs = 0, hitches = 0, vmHitches = 0, maxFrameMs = 0, since = 0 }
+local function PerfNow()
+    if debugprofilestop then return debugprofilestop() end
+    return (GetTime and GetTime() or 0) * 1000
+end
+
+function VM:PerfWrap(obj, method, label)
+    if type(obj) ~= "table" or type(obj[method]) ~= "function" or obj["__perf_" .. method] then return end
+    local orig = obj[method]
+    local st = { calls = 0, total = 0, max = 0 }
+    VM.perf.stats[label] = st
+    obj["__perf_" .. method] = true
+    local function finish(t0, ...)
+        local dt = PerfNow() - t0
+        local P = VM.perf
+        P.depth = P.depth - 1
+        st.calls = st.calls + 1
+        st.total = st.total + dt
+        if dt > st.max then st.max = dt end
+        if P.depth == 0 then P.frameMs = P.frameMs + dt end
+        return ...
+    end
+    obj[method] = function(...)
+        VM.perf.depth = VM.perf.depth + 1
+        return finish(PerfNow(), orig(...))
+    end
+end
+
+function VM:InstallPerfProbes()
+    if self.perfInstalled then return end
+    self.perfInstalled = true
+    self.perf.since = time()
+    local probes = {
+        { self.UI, "RefreshInventory", "UI: Vault tab" }, { self.UI, "RefreshRequests", "UI: Requests tab" },
+        { self.UI, "RefreshLedger", "UI: Ledger tab" }, { self.UI, "RefreshRanking", "UI: Ranking tab" },
+        { self.UI, "RefreshRoster", "UI: Roster tab" }, { self.UI, "RefreshSettings", "UI: Settings tab" },
+        { self.Comms, "OnMessageReceived", "Sync: incoming message" },
+        { self.BankScanner, "ScanBank", "Bank: scan items" }, { self.BankScanner, "ScanLogs", "Bank: item log" },
+        { self.BankScanner, "ScanMoneyLogs", "Bank: money log" },
+        { self.Ledger, "GetAggregatedByMain", "Ledger: totals" }, { self.Ledger, "AutoPairReturns", "Ledger: auto-pair" },
+        { self.Ledger, "CleanupDuplicates", "Ledger: duplicates" }, { self.Ledger, "GetPaymentCustody", "Ledger: payments" },
+        { self.Minimap, "UpdateBadge", "Minimap badge" },
+    }
+    for _, p in ipairs(probes) do self:PerfWrap(p[1], p[2], p[3]) end
+    -- Frame hitches: a frame over 100ms, and how much of the previous frame Vault Manager used
+    local f = CreateFrame("Frame")
+    f:SetScript("OnUpdate", function(_, elapsed)
+        local P = VM.perf
+        if elapsed > 0.1 then
+            P.hitches = P.hitches + 1
+            if P.frameMs > 30 then P.vmHitches = P.vmHitches + 1 end
+        end
+        if P.frameMs > P.maxFrameMs then P.maxFrameMs = P.frameMs end
+        P.lastFrameMs = P.frameMs
+        P.frameMs = 0
+    end)
+end
+
+function VM:PrintPerf()
+    local P = self.perf
+    local mins = math.max(1, math.floor((time() - (P.since or time())) / 60))
+    print(string.format("|cff00ccff[Vault Manager Performance]|r last %d min", mins))
+    print(string.format("  Frame hitches over 100ms: |cffffff00%d|r, with Vault Manager busy (>30ms): |cffffff00%d|r, most VM time in one frame: |cffffff00%.0fms|r",
+        P.hitches, P.vmHitches, P.maxFrameMs))
+    local rows = {}
+    for label, st in pairs(P.stats) do
+        if st.calls > 0 then rows[#rows + 1] = { label = label, st = st } end
+    end
+    table.sort(rows, function(a, b) return a.st.total > b.st.total end)
+    for i = 1, math.min(10, #rows) do
+        local st = rows[i].st
+        print(string.format("  %s: %d calls, %.0fms total, avg %.1fms, max %.0fms", rows[i].label, st.calls, st.total, st.total / st.calls, st.max))
+    end
+    if #rows == 0 then print("  No measurements yet.") end
+end
+
+function VM:ResetPerf()
+    local P = self.perf
+    for _, st in pairs(P.stats) do st.calls, st.total, st.max = 0, 0, 0 end
+    P.hitches, P.vmHitches, P.maxFrameMs, P.since = 0, 0, 0, time()
+end
+
 function VM:IsNewerVersion(remoteVer, localVer)
     return self:CompareVersions(remoteVer, localVer) > 0
 end
@@ -83,6 +180,10 @@ local function InitGuildSubTables(db)
             db.uiPrefs[k] = v
         end
     end
+    db.minimap = db.minimap or { angle = 220, hide = false }
+    if db.minimap.angle == nil then db.minimap.angle = 220 end
+    if db.minimap.hide == nil then db.minimap.hide = false end
+
     db.inventory = db.inventory or { lastScan = 0, scannedBy = "", gold = 0, tabs = {} }
     if db.inventory.gold == nil then db.inventory.gold = 0 end
     db.vault = db.vault or db.inventory
@@ -93,6 +194,7 @@ local function InitGuildSubTables(db)
     db.roster = db.roster or db.mains
     db.rosterCache = db.rosterCache or {}
     db.memberClasses = db.memberClasses or {}
+    db.rankNames = db.rankNames or {}
     db.archivedMembers = db.archivedMembers or {}
     db.tabRules = db.tabRules or {}
     db.scanMetadata = db.scanMetadata or db.inventory
@@ -113,20 +215,151 @@ VM.CLASS_COLORS = {
     WARLOCK = "9482C9",
     DRUID = "FF7D0A",
     DEATHKNIGHT = "C41F3B",
+    MONK = "00FF96",
+    DEMONHUNTER = "A330C9",
+    EVOKER = "33937F",
 }
 
 function VM:NormalizeClassToken(classStr)
     if not classStr or classStr == "" then return nil end
-    local upper = strupper(classStr):gsub("%s+", "")
+    local upper = strupper(tostring(classStr)):gsub("%s+", "")
+    if self.CLASS_COLORS[upper] or (RAID_CLASS_COLORS and RAID_CLASS_COLORS[upper]) then
+        return upper
+    end
+    local lowerIn = tostring(classStr):lower()
+    if LOCALIZED_CLASS_NAMES_MALE then
+        for token, locName in pairs(LOCALIZED_CLASS_NAMES_MALE) do
+            if type(locName) == "string" and locName:lower() == lowerIn then
+                return strupper(token):gsub("%s+", "")
+            end
+        end
+    end
+    if LOCALIZED_CLASS_NAMES_FEMALE then
+        for token, locName in pairs(LOCALIZED_CLASS_NAMES_FEMALE) do
+            if type(locName) == "string" and locName:lower() == lowerIn then
+                return strupper(token):gsub("%s+", "")
+            end
+        end
+    end
     return upper
+end
+
+function VM:GetHexForClassToken(token)
+    if not token or token == "" then return nil end
+    local normToken = self:NormalizeClassToken(token)
+    if not normToken then return nil end
+    if self.CLASS_COLORS[normToken] then
+        return self.CLASS_COLORS[normToken]
+    end
+    if RAID_CLASS_COLORS and RAID_CLASS_COLORS[normToken] then
+        local c = RAID_CLASS_COLORS[normToken]
+        if c.colorStr and type(c.colorStr) == "string" and #c.colorStr >= 8 then
+            return c.colorStr:sub(3, 8)
+        elseif c.r and c.g and c.b then
+            return string.format("%02X%02X%02X",
+                math.floor(c.r * 255 + 0.5),
+                math.floor(c.g * 255 + 0.5),
+                math.floor(c.b * 255 + 0.5))
+        end
+    end
+    return nil
+end
+
+-- Generic name key resolver: exact match -> case-insensitive exact -> unambiguous first-word match
+-- Lookup index per name table (lowercase name -> key, first word -> key or false when ambiguous).
+-- Built once and reused for a few seconds: a linear scan per lookup made Ledger totals and every
+-- incoming sync message scan the whole roster for each entry (stutter when members log in).
+local nameIndexCache = setmetatable({}, { __mode = "k" })
+local NAME_INDEX_TTL = 5
+
+local function GetNameIndex(tbl)
+    local now = (GetTime and GetTime()) or 0
+    local idx = nameIndexCache[tbl]
+    if idx and (now - idx.at) < NAME_INDEX_TTL then return idx end
+    idx = { at = now, lower = {}, first = {} }
+    for k in pairs(tbl) do
+        if type(k) == "string" then
+            local kl = k:lower()
+            if idx.lower[kl] == nil then idx.lower[kl] = k end
+            local first = kl:match("^(%S+)%s+%S")
+            if first then
+                if idx.first[first] == nil then idx.first[first] = k else idx.first[first] = false end
+            end
+        end
+    end
+    nameIndexCache[tbl] = idx
+    return idx
+end
+
+function VM:InvalidateNameIndex()
+    nameIndexCache = setmetatable({}, { __mode = "k" })
+    self.canonicalCache = nil
+end
+
+function VM:ResolveNameKey(tbl, charName)
+    if type(tbl) ~= "table" then return nil end
+    local norm = self:NormalizeName(charName)
+    if norm == "" or norm == "GUILD" or norm == "UNATTRIBUTED" then return nil end
+    if tbl[norm] ~= nil then return norm end
+
+    local idx = GetNameIndex(tbl)
+    local normLower = norm:lower()
+    local k = idx.lower[normLower]
+    if k ~= nil and tbl[k] ~= nil then return k end
+
+    -- First-word fallback (for servers with two-word character names where logs only record the first name)
+    if not norm:find("%s") then
+        local fk = idx.first[normLower]
+        if fk and tbl[fk] ~= nil then return fk end
+    end
+    return nil
 end
 
 function VM:GetClassHex(charName)
     local norm = self:NormalizeName(charName)
-    if norm == "" then return nil end
-    local classToken = self.db and self.db.memberClasses and self.db.memberClasses[norm]
-    if classToken and self.CLASS_COLORS[classToken] then
-        return self.CLASS_COLORS[classToken]
+    if norm == "" or norm == "GUILD" or norm == "UNATTRIBUTED" then return nil end
+    local classes = self.db and self.db.memberClasses
+    if classes then
+        local key = self:ResolveNameKey(classes, norm)
+        if key then
+            local hex = self:GetHexForClassToken(classes[key])
+            if hex then return hex end
+        end
+    end
+    if IsInGuild() and GetNumGuildMembers then
+        local normLower = norm:lower()
+        local allowPrefix = not norm:find("%s")
+        local prefix = normLower .. " "
+        local prefixLen = #prefix
+        local total = GetNumGuildMembers() or 0
+        local prefixToken, prefixCount = nil, 0
+
+        for i = 1, total do
+            local rName, _, _, _, rClass, _, _, _, _, _, rClassFile = GetGuildRosterInfo(i)
+            if rName then
+                local rNorm = self:NormalizeName(rName)
+                local rLower = rNorm:lower()
+                local token = (rClassFile and rClassFile ~= "") and self:NormalizeClassToken(rClassFile) or self:NormalizeClassToken(rClass)
+                if rLower == normLower then
+                    local hex = self:GetHexForClassToken(token)
+                    if hex then
+                        if self.db then
+                            self.db.memberClasses = self.db.memberClasses or {}
+                            self.db.memberClasses[rNorm] = token
+                        end
+                        return hex
+                    end
+                    return nil
+                elseif allowPrefix and #rLower > prefixLen and rLower:sub(1, prefixLen) == prefix then
+                    prefixToken = token
+                    prefixCount = prefixCount + 1
+                end
+            end
+        end
+
+        if prefixCount == 1 and prefixToken then
+            return self:GetHexForClassToken(prefixToken)
+        end
     end
     return nil
 end
@@ -154,6 +387,7 @@ local DEFAULT_DB = {
         rankingPriceMode = "live",
         hideOfficers = false,
         rankingPeriod = "ALL",
+        autoOpenAtBank = true,
     }
 }
 
@@ -172,46 +406,435 @@ function VM:NormalizeName(name)
     if not name or name == "" then return "" end
     local clean = strtrim(strsplit("-", name))
     if clean == "" then return "" end
+    local upper = clean:upper()
+    if upper == "GUILD" then return "GUILD" end
+    if upper == "UNATTRIBUTED" then return "UNATTRIBUTED" end
     return clean:sub(1, 1):upper() .. clean:sub(2)
+end
+
+function VM:NormalizeActor(name)
+    if not name or name == "" then return "UNATTRIBUTED" end
+    local n = self:NormalizeName(name)
+    if n == "" or n == "UNATTRIBUTED" then return "UNATTRIBUTED" end
+    return n
+end
+
+function VM:NormalizeAction(actionOrType)
+    local s = tostring(actionOrType or ""):upper()
+    if s:find("OUT") or s:find("WITHDRAW") or s == "2" then
+        return "OUT"
+    end
+    return "IN"
+end
+
+function VM:NormalizeItemKey(itemID, itemLink, itemName)
+    local id = tonumber(itemID) or 0
+    if id == 0 and itemLink and type(itemLink) == "string" then
+        id = tonumber(itemLink:match("item:(%d+)")) or 0
+    end
+    local name = ""
+    if itemName and type(itemName) == "string" and itemName ~= "" and not itemName:find("^Item %d+$") then
+        name = itemName:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("^%[", ""):gsub("%]$", ""):match("^%s*(.-)%s*$")
+    end
+    if (not name or name == "") and itemLink and type(itemLink) == "string" then
+        name = itemLink:match("%[(.-)%]")
+        if name then
+            name = name:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):match("^%s*(.-)%s*$")
+        end
+    end
+    if (not name or name == "") and id > 0 and GetItemInfo then
+        local n = GetItemInfo(id)
+        if n and n ~= "" then name = n end
+    end
+    if name and name ~= "" and name:lower() ~= "unknown item" and name:lower() ~= "unknown" then
+        return "NAME:" .. name:lower()
+    elseif id > 0 then
+        return "ID:" .. id
+    else
+        return "ID:0"
+    end
+end
+
+-- Canonical actor key for log deduplication: resolves first-word log/UnitName variants
+-- (e.g. "Thallock" vs "Thallock Dotcom") to the guild roster name when unambiguous.
+function VM:CanonicalActor(name)
+    if name == nil then return self:NormalizeActor(name) end
+    -- Memoized per name until the roster changes (called for every Ledger entry in sync and scans)
+    local memo = self.canonicalCache
+    local now = (GetTime and GetTime()) or 0
+    if not memo or (now - memo.at) >= NAME_INDEX_TTL then
+        memo = { at = now, map = {} }
+        self.canonicalCache = memo
+    end
+    local hit = memo.map[name]
+    if hit then return hit end
+    local n = self:NormalizeActor(name)
+    local result = n
+    if n ~= "UNATTRIBUTED" and n ~= "GUILD" then
+        local cache = self.db and self.db.rosterCache
+        if cache and next(cache) then
+            local key = self:ResolveNameKey(cache, n)
+            if key then result = key end
+        end
+    end
+    memo.map[name] = result
+    return result
+end
+
+-- Loose character comparison: exact, case-insensitive, or first-word vs two-word name
+function VM:IsSameCharacter(a, b)
+    local na, nb = self:NormalizeName(a), self:NormalizeName(b)
+    if na == "" or nb == "" then return false end
+    local la, lb = na:lower(), nb:lower()
+    if la == lb then return true end
+    if not la:find("%s") and lb:sub(1, #la + 1) == (la .. " ") then return true end
+    if not lb:find("%s") and la:sub(1, #lb + 1) == (lb .. " ") then return true end
+    return self:CanonicalActor(na) == self:CanonicalActor(nb)
+end
+
+function VM:GetTxMatchKey(tx)
+    if not tx then return "" end
+    local isGold = (tx.itemID == 0 or tx.itemLink == "GOLD" or tx.source == "BANK_MONEY_LOG" or tx.source == "MANUAL_GOLD" or (tx.itemName and (tx.itemName:find("Gold Deposit") or tx.itemName:find("Gold Withdrawal"))))
+    local action = self:NormalizeAction(tx.type)
+    local actor = self:CanonicalActor(tx.rawSender or tx.player)
+    if isGold then
+        local copper = (tx.unitPriceAtTime or 0) * (tx.count or 1)
+        return string.format("GOLD:%s:%s:%d", action, actor, copper)
+    else
+        local itemKey = self:NormalizeItemKey(tx.itemID, tx.itemLink, tx.itemName)
+        local count = tonumber(tx.count or 1)
+        return string.format("ITEM:%s:%s:%s:%d", action, actor, itemKey, count)
+    end
 end
 
 function VM:GetPlayerName()
     return self:NormalizeName(UnitName("player"))
 end
 
+-- Single source of truth for officer ranks (used locally, for peers, for tab rules and P2P trust).
+-- Guild Master (rank 0) is always an officer. Other ranks come from the guild-wide officer rank
+-- setting (Settings > Officer Ranks, synced between officers); default = ranks 0 and 1.
+function VM:IsAdminRank(rankIndex)
+    return type(rankIndex) == "number" and rankIndex >= 0 and rankIndex <= VM.ADMIN_MAX_RANK_INDEX
+end
+
+function VM:IsAdmin()
+    if not IsInGuild() then return false end
+    local _, _, rankIndex = GetGuildInfo("player")
+    if self:IsAdminRank(rankIndex) then return true end
+    return (IsGuildLeader and IsGuildLeader()) and true or false
+end
+
+function VM:IsOfficerRank(rankIndex)
+    if type(rankIndex) ~= "number" or rankIndex < 0 then return false end
+    -- Admin ranks are always officers; delegated ranks come from the admin-managed setting
+    if self:IsAdminRank(rankIndex) then return true end
+    local cfg = self.db and self.db.officerRanks
+    if type(cfg) == "table" and type(cfg.ranks) == "table" then
+        return cfg.ranks[rankIndex] == true
+    end
+    return rankIndex <= VM.OFFICER_MAX_RANK_INDEX
+end
+
+-- Guild ranks as { index = 0.., name = "..." } (index 0 = Guild Master)
+function VM:GetGuildRankList()
+    local list = {}
+    local num = (GuildControlGetNumRanks and GuildControlGetNumRanks()) or 0
+    if num <= 0 and self.db and self.db.rankNames then
+        for idx in pairs(self.db.rankNames) do
+            if type(idx) == "number" and idx + 1 > num then num = idx + 1 end
+        end
+    end
+    for i = 0, math.max(0, num - 1) do
+        local name = (self.db and self.db.rankNames and self.db.rankNames[i]) or nil
+        if (not name or name == "") and GuildControlGetRankName then
+            local ok, n = pcall(GuildControlGetRankName, i + 1)
+            if ok and n and n ~= "" then name = n end
+        end
+        table.insert(list, { index = i, name = name or ("Rank " .. i) })
+    end
+    return list
+end
+
+-- Admin (Guild Master / built-in officer rank): choose which additional ranks get officer functions
+-- (e.g. "Raid Leader", "Officer Alt"). Delegated ranks can never change this setting themselves.
+-- Trust follows the in-game rank: an extra rank only gets Vault Manager's officer functions when it
+-- can read the officer chat in Guild Control. Returns true / false, or nil when this client cannot
+-- read rank permissions (then the Guild Master's choice is used as is).
+local officerChatFlagIndex
+local function OfficerChatFlagIndex()
+    if officerChatFlagIndex then return officerChatFlagIndex end
+    for i = 1, 24 do
+        local label = _G["GUILDCONTROL_OPTION" .. i]
+        if type(label) == "string" then
+            local l = label:lower()
+            if l:find("officer") and l:find("listen") then
+                officerChatFlagIndex = i
+                return i
+            end
+        end
+    end
+    officerChatFlagIndex = 3   -- standard order: guild chat listen/speak, officer chat listen
+    return officerChatFlagIndex
+end
+
+function VM:RankHasOfficerRights(rankIndex)
+    if type(rankIndex) ~= "number" then return nil end
+    if self:IsAdminRank(rankIndex) then return true end
+    if not GuildControlSetRank or not GuildControlGetRankFlags then return nil end
+    local ok, flags = pcall(function()
+        GuildControlSetRank(rankIndex + 1)
+        local first = GuildControlGetRankFlags(rankIndex + 1)
+        if type(first) == "table" then return first end
+        return { GuildControlGetRankFlags(rankIndex + 1) }
+    end)
+    if not ok or type(flags) ~= "table" or #flags == 0 then return nil end
+    local v = flags[OfficerChatFlagIndex()]
+    if v == nil then return nil end
+    return (v == true or v == 1) and true or false
+end
+
+-- Officer functions follow the game: besides the Guild Master and the officer rank, every rank the
+-- Guild Master gave officer rights in Guild Control (Officer Chat) gets them automatically. An admin
+-- client that can read rank permissions keeps the shared list (ORANKS) in line with the game.
+local lastRankSyncAt = 0
+function VM:SyncOfficerRanksFromGame(force)
+    if not self.db or not self:IsAdmin() then return end
+    local nowGT = (GetTime and GetTime()) or 0
+    if not force and (nowGT - lastRankSyncAt) < 60 then return end
+    lastRankSyncAt = nowGT
+    local ranks, names = {}, {}
+    for _, r in ipairs(self:GetGuildRankList()) do
+        if not self:IsAdminRank(r.index) then
+            local has = self:RankHasOfficerRights(r.index)
+            if has == nil then return end   -- this client cannot read rank permissions: change nothing
+            if has then
+                ranks[r.index] = true
+                table.insert(names, r.name)
+            end
+        end
+    end
+    local cur = (type(self.db.officerRanks) == "table" and self.db.officerRanks.ranks) or {}
+    local same = true
+    for idx in pairs(ranks) do if not cur[idx] then same = false end end
+    for idx, on in pairs(cur) do if on and not ranks[idx] then same = false end end
+    if same then return end
+    self.db.officerRanks = { ranks = ranks, updatedAt = time(), updatedBy = self:GetPlayerName() }
+    if self.Comms and self.Comms.BroadcastOfficerRanks then self.Comms:BroadcastOfficerRanks() end
+    self:ValidateTabRules()
+    if #names > 0 then
+        self:Print("Officer functions also apply to: " .. table.concat(names, ", ") .. " (officer rights in Guild Control).")
+    else
+        self:Print("Officer functions apply to the Guild Master and the officer rank (no other rank has officer rights in Guild Control).")
+    end
+    if self.UI then self.UI:RefreshAll() end
+end
+
+function VM:SetOfficerRank(rankIndex, isOfficer)
+    if type(rankIndex) ~= "number" or self:IsAdminRank(rankIndex) then return end
+    if not self:IsAdmin() then
+        self:Print("|cffff4444Only the Guild Master and the guild's officer rank can change officer ranks.|r")
+        return
+    end
+    if isOfficer and self:RankHasOfficerRights(rankIndex) == false then
+        self:Print("|cffff4444This rank has no officer rights in the game. Give it Officer Chat in Guild Control first.|r")
+        return
+    end
+    local ranks = {}
+    for _, r in ipairs(self:GetGuildRankList()) do
+        if not self:IsAdminRank(r.index) and self:IsOfficerRank(r.index) then ranks[r.index] = true end
+    end
+    ranks[rankIndex] = isOfficer and true or nil
+    self.db.officerRanks = { ranks = ranks, updatedAt = time(), updatedBy = self:GetPlayerName() }
+    if self.Comms and self.Comms.BroadcastOfficerRanks then self.Comms:BroadcastOfficerRanks() end
+    self:ValidateTabRules()
+    if self.UI then self.UI:RefreshAll() end
+end
+
 function VM:IsOfficer()
     if not IsInGuild() then return false end
     local _, _, rankIndex = GetGuildInfo("player")
-    if rankIndex ~= nil and rankIndex <= VM.OFFICER_MAX_RANK_INDEX then
+    if self:IsOfficerRank(rankIndex) then
         return true
     end
     if IsGuildLeader and IsGuildLeader() then
         return true
     end
-    if CanEditOfficerNote and CanEditOfficerNote() then
-        return true
-    end
     return false
 end
 
-function VM:IsOfficerName(name)
+-- Guild rank index of a character (roster cache, then live roster incl. first-word match); nil if unknown
+function VM:GetRankIndexForName(name)
     local norm = self:NormalizeName(name)
-    if norm == "" then return false end
-    local rankIndex = self.db.rosterCache[norm]
-    if type(rankIndex) ~= "number" then
-        if IsInGuild() then
-            local total = GetNumGuildMembers() or 0
-            for i = 1, total do
-                local rName, _, rIndex = GetGuildRosterInfo(i)
-                if rName and self:NormalizeName(rName) == norm then
-                    self.db.rosterCache[norm] = rIndex or 99
-                    return (rIndex ~= nil and rIndex <= VM.OFFICER_MAX_RANK_INDEX)
+    if norm == "" or norm == "GUILD" or norm == "UNATTRIBUTED" then return nil end
+
+    local key = self:ResolveNameKey(self.db.rosterCache, norm)
+    local rankIndex = key and self.db.rosterCache[key] or nil
+    if type(rankIndex) == "number" then return rankIndex end
+
+    if IsInGuild() and GetNumGuildMembers then
+        local total = GetNumGuildMembers() or 0
+        local normLower = norm:lower()
+        local allowPrefix = not norm:find("%s")
+        local prefix = normLower .. " "
+        local prefixLen = #prefix
+        local prefixRank, prefixCount = nil, 0
+
+        for i = 1, total do
+            local rName, _, rIndex = GetGuildRosterInfo(i)
+            if rName then
+                local rNorm = self:NormalizeName(rName)
+                local rLower = rNorm:lower()
+                if rLower == normLower then
+                    self.db.rosterCache[rNorm] = rIndex or 99
+                    return rIndex
+                elseif allowPrefix and #rLower > prefixLen and rLower:sub(1, prefixLen) == prefix then
+                    prefixRank = rIndex
+                    prefixCount = prefixCount + 1
                 end
             end
         end
-        return false
+        if prefixCount == 1 and type(prefixRank) == "number" then
+            return prefixRank
+        end
     end
-    return rankIndex <= VM.OFFICER_MAX_RANK_INDEX
+    return nil
+end
+
+function VM:IsOfficerName(name)
+    return self:IsOfficerRank(self:GetRankIndexForName(name))
+end
+
+function VM:IsGuildMaster()
+    if not IsInGuild() then return false end
+    local _, _, rankIndex = GetGuildInfo("player")
+    if rankIndex == 0 then return true end
+    return (IsGuildLeader and IsGuildLeader()) and true or false
+end
+
+function VM:IsGuildMasterName(name)
+    return self:GetRankIndexForName(name) == 0
+end
+
+-- Roster name of the Guild Master (rank 0), or nil when the roster has not loaded
+function VM:GetGuildMasterName()
+    local cache = self.db and self.db.rosterCache
+    if not cache then return nil end
+    local found
+    for name, rank in pairs(cache) do
+        if rank == 0 and type(name) == "string" then
+            if found and found ~= name then return nil end
+            found = name
+        end
+    end
+    return found
+end
+
+--------------------------------------------------------------------------------
+-- Guild-wide data reset (two-step: an admin requests, the Guild Master approves)
+-- Data only (ledger, requests, vault cache, pending CoD); configuration (tab rules, officer ranks,
+-- alt links) is kept. Everything is rebuilt from the visible Guild Bank logs on the next scan.
+--------------------------------------------------------------------------------
+VM.RESET_REQUEST_TTL = 24 * 3600
+
+function VM:WipeGuildData()
+    if not self.db then return end
+    self.db.inventory = { lastScan = 0, scannedBy = "", gold = 0, tabs = {} }
+    self.db.vault = self.db.inventory
+    self.db.scanMetadata = self.db.inventory
+    self.db.ledger = {}
+    self.db.processedBankLogs = {}
+    self.db.requests = {}
+    self.db.fulfillments = self.db.requests
+    self.db.pendingCod = nil
+    self.db.pendingReset = nil
+    if self.Needs then self.Needs:Wipe() end
+    if self.Fulfillment then self.Fulfillment.fulfillStarted = {} end
+end
+
+function VM:GetPendingReset()
+    local r = self.db and self.db.pendingReset
+    if type(r) ~= "table" then return nil end
+    if (time() - (tonumber(r.at) or 0)) > VM.RESET_REQUEST_TTL then
+        self.db.pendingReset = nil
+        return nil
+    end
+    return r
+end
+
+-- Guild Master only: performs the reset and announces the new epoch to the guild
+function VM:ResetGuildData(requestedBy)
+    if not self:IsGuildMaster() then
+        self:Print("|cffff4444Only the Guild Master can carry out a guild-wide reset.|r")
+        return
+    end
+    local me = self:CanonicalActor(self:GetPlayerName())
+    -- Always above any epoch seen in the guild (older 1.4.x clients could have counted it up themselves),
+    -- otherwise those clients would ignore this reset
+    local seen = (self.Comms and self.Comms.maxSeenEpoch) or 0
+    self.db.dbEpoch = math.max(self.db.dbEpoch or 1, seen) + 1
+    self:WipeGuildData()
+    self.db.epochApprovedBy = me
+    self.db.epochAt = time()
+    if self.Comms then
+        self.Comms:BroadcastEpoch()
+        -- Older 1.4.x clients also wipe tab rules and alt links on a reset: re-send the configuration
+        -- right away (they accept RULE/MAIN from the Guild Master)
+        local comms = self.Comms
+        local function ResendConfig()
+            comms:BroadcastTabRules(0)
+            comms:BroadcastMains(0)
+        end
+        if C_Timer and C_Timer.After then C_Timer.After(3, ResendConfig) else ResendConfig() end
+    end
+    self:Print(string.format("|cffffaa00Guild-wide reset done (epoch %d%s). All members' data is cleared; it is rebuilt from the Guild Bank logs on the next scan.|r",
+        self.db.dbEpoch, (requestedBy and requestedBy ~= "") and (", requested by " .. requestedBy) or ""))
+    if self.BankScanner and self.BankScanner:IsBankOpen() then
+        self.BankScanner:SchedulePostWithdrawScan()
+    end
+    if self.Minimap and self.Minimap.UpdateBadge then self.Minimap:UpdateBadge() end
+    if self.UI then self.UI:RefreshAll() end
+end
+
+-- Step 1 (admin): the Guild Master resets directly; other admins send a request for GM approval
+function VM:RequestGuildReset()
+    if not self:IsAdmin() then
+        self:Print("|cffff4444Only the Guild Master or the guild's officer rank can request a guild-wide reset.|r")
+        return
+    end
+    if self:IsGuildMaster() then
+        self:ResetGuildData()
+        return
+    end
+    local me = self:CanonicalActor(self:GetPlayerName())
+    self.db.pendingReset = {
+        id = string.format("RST_%d_%d", time(), math.random(1000, 9999)),
+        by = me,
+        at = time(),
+    }
+    if self.Comms then self.Comms:BroadcastResetRequest() end
+    self:Print("|cffffaa00Guild-wide reset requested. The Guild Master must approve it (valid for 24 hours).|r")
+    if self.UI then self.UI:RefreshAll() end
+end
+
+-- Step 2 (Guild Master)
+function VM:ApproveGuildReset(id)
+    local r = self:GetPendingReset()
+    if not r or (id and r.id ~= id) then return end
+    self:ResetGuildData(r.by)
+end
+
+function VM:DeclineGuildReset(id)
+    local r = self:GetPendingReset()
+    if not r or (id and r.id ~= id) or not self:IsGuildMaster() then return end
+    self.db.pendingReset = nil
+    if self.Comms then self.Comms:BroadcastResetDecline(r.id) end
+    self:Print("Guild-wide reset request declined.")
+    if self.UI then self.UI:RefreshAll() end
+end
+
+function VM:IsAdminName(name)
+    return self:IsAdminRank(self:GetRankIndexForName(name))
 end
 
 function VM:UpdateRosterCache()
@@ -219,40 +842,76 @@ function VM:UpdateRosterCache()
     local total = GetNumGuildMembers()
     if total and total > 0 then
         local fresh = {}
+        local levels = {}
         self.db.memberClasses = self.db.memberClasses or {}
+        self.db.rankNames = self.db.rankNames or {}
         for i = 1, total do
-            local name, _, rankIndex, _, class, _, _, _, _, _, classFileName = GetGuildRosterInfo(i)
+            local name, rankName, rankIndex, level, class, _, _, _, _, _, classFileName = GetGuildRosterInfo(i)
             if name then
                 local norm = self:NormalizeName(name)
                 fresh[norm] = rankIndex
-                local token = classFileName
-                if not token or token == "" then
-                    token = self:NormalizeClassToken(class)
-                else
-                    token = strupper(token):gsub("%s+", "")
+                if tonumber(level) then levels[norm] = tonumber(level) end
+                if rankIndex ~= nil and rankName and rankName ~= "" then
+                    self.db.rankNames[rankIndex] = rankName
                 end
+                local token = (classFileName and classFileName ~= "") and self:NormalizeClassToken(classFileName) or self:NormalizeClassToken(class)
                 if token and token ~= "" then
                     self.db.memberClasses[norm] = token
                 end
             end
         end
         self.db.rosterCache = fresh
+        self.db.memberLevels = levels
     end
+    self:InvalidateNameIndex()
     local pName = self:GetPlayerName()
     if pName ~= "" then
         self.db.memberClasses = self.db.memberClasses or {}
         local _, pClass = UnitClass("player")
         if pClass then
-            self.db.memberClasses[pName] = strupper(pClass):gsub("%s+", "")
+            self.db.memberClasses[pName] = self:NormalizeClassToken(pClass)
         end
     end
 end
 
+-- Character level from the guild roster (nil for former members)
+function VM:GetMemberLevel(charName)
+    local levels = self.db and self.db.memberLevels
+    if not levels then return nil end
+    local key = self:ResolveNameKey(levels, charName)
+    return key and levels[key] or nil
+end
+
+function VM:GetMemberRankIndex(charName)
+    local norm = self:NormalizeName(charName)
+    if norm == "" or not self.db or not self.db.rosterCache then return 999 end
+    local key = self:ResolveNameKey(self.db.rosterCache, norm)
+    if key and type(self.db.rosterCache[key]) == "number" then
+        return self.db.rosterCache[key]
+    end
+    return 999
+end
+
+function VM:GetRankName(rankIndex)
+    if type(rankIndex) ~= "number" or rankIndex >= 999 then return "Legacy Members" end
+    if self.db and self.db.rankNames and self.db.rankNames[rankIndex] then
+        return self.db.rankNames[rankIndex]
+    end
+    if GuildControlGetRankName then
+        local ok, rName = pcall(GuildControlGetRankName, rankIndex + 1)
+        if ok and rName and rName ~= "" then return rName end
+    end
+    return "Rank " .. tostring(rankIndex)
+end
+
 function VM:IsLegacyMember(charName)
     local norm = self:NormalizeName(charName)
-    if norm == "" or norm == "Unattributed" or norm == "UNATTRIBUTED" then return false end
-    if not next(self.db.rosterCache) then return false end
-    return not self.db.rosterCache[norm]
+    if norm == "" or norm == "UNATTRIBUTED" or norm == "GUILD" then return false end
+    if not self.db or not self.db.rosterCache or not next(self.db.rosterCache) then return false end
+    if self:ResolveNameKey(self.db.rosterCache, norm) ~= nil then
+        return false
+    end
+    return true
 end
 
 function VM:MigrateMainsFormat()
@@ -263,19 +922,39 @@ function VM:MigrateMainsFormat()
     end
 end
 
+-- Resolves character to its canonical guild-roster name (merges first-word log names with two-word roster names) and main link
 function VM:GetMainFor(charName)
     local norm = self:NormalizeName(charName)
-    local visited = {}
-    while self.db.mains[norm] and self.db.mains[norm].main and self.db.mains[norm].main ~= "" and not visited[norm] do
-        visited[norm] = true
-        norm = self.db.mains[norm].main
+    if norm == "" or norm == "GUILD" or norm == "UNATTRIBUTED" then return norm end
+
+    local function Canonicalize(n)
+        if self.db and self.db.rosterCache then
+            local rKey = self:ResolveNameKey(self.db.rosterCache, n)
+            if rKey then return rKey end
+        end
+        return n
     end
-    return norm
+
+    local visited = {}
+    local curr = norm
+    while not visited[curr] do
+        visited[curr] = true
+        local canonical = Canonicalize(curr)
+        visited[canonical] = true
+
+        local entry = self.db and self.db.mains and (self.db.mains[canonical] or self.db.mains[curr])
+        if entry and entry.main and entry.main ~= "" then
+            curr = self:NormalizeName(entry.main)
+        else
+            return canonical
+        end
+    end
+    return Canonicalize(curr)
 end
 
 function VM:SetMainCharacter(newMain, charsToLink)
     local targetMain = self:NormalizeName(newMain)
-    if targetMain == "" then return end
+    if targetMain == "" or targetMain == "GUILD" or targetMain == "UNATTRIBUTED" then return end
 
     local now = time()
     local group = { [targetMain] = true }
@@ -284,7 +963,9 @@ function VM:SetMainCharacter(newMain, charsToLink)
     if charsToLink then
         for _, c in ipairs(charsToLink) do
             local normC = self:NormalizeName(c)
-            if normC ~= "" then table.insert(queue, normC) end
+            if normC ~= "" and normC ~= "GUILD" and normC ~= "UNATTRIBUTED" then
+                table.insert(queue, normC)
+            end
         end
     end
 
@@ -351,7 +1032,7 @@ end
 function VM:MergeCharacter(oldName, newName)
     local oldNorm = self:NormalizeName(oldName)
     local newNorm = self:NormalizeName(newName)
-    if oldNorm == "" or newNorm == "" or oldNorm == oldNorm then return end
+    if oldNorm == "" or newNorm == "" or oldNorm == newNorm then return end
 
     if self.db.ledger then
         for _, tx in pairs(self.db.ledger) do
@@ -414,15 +1095,21 @@ function VM:GetGuildRosterNames(includeLegacy)
     if includeLegacy then
         local legacy = {}
         for char in pairs(self.db.mains) do
-            if not seen[char] then
-                table.insert(legacy, char)
-                seen[char] = true
+            if char ~= "UNATTRIBUTED" and char ~= "GUILD" and not seen[char] then
+                local canon = self:GetMainFor(char)
+                if not seen[canon] then
+                    table.insert(legacy, char)
+                    seen[char] = true
+                end
             end
         end
         for _, tx in pairs(self.db.ledger) do
-            if tx.player and tx.player ~= "UNATTRIBUTED" and not seen[tx.player] then
-                table.insert(legacy, tx.player)
-                seen[tx.player] = true
+            if tx.player and tx.player ~= "UNATTRIBUTED" and tx.player ~= "GUILD" and not seen[tx.player] then
+                local canon = self:GetMainFor(tx.player)
+                if not seen[canon] then
+                    table.insert(legacy, tx.player)
+                    seen[tx.player] = true
+                end
             end
         end
         table.sort(legacy)
@@ -455,15 +1142,22 @@ function VM:GetRosterHierarchy(includeLegacy)
     for mainName, alts in pairs(mainsMap) do
         table.sort(alts)
         local isLeg = self:IsLegacyMember(mainName)
+        local rankIdx = isLeg and 999 or self:GetMemberRankIndex(mainName)
+        local rankName = isLeg and "Legacy Members" or self:GetRankName(rankIdx)
         table.insert(hierarchy, {
             name = mainName,
             isLegacy = isLeg,
+            rankIndex = rankIdx,
+            rankName = rankName,
             alts = alts
         })
     end
 
     table.sort(hierarchy, function(a, b)
         if a.isLegacy ~= b.isLegacy then return not a.isLegacy end
+        if (a.rankIndex or 999) ~= (b.rankIndex or 999) then
+            return (a.rankIndex or 999) < (b.rankIndex or 999)
+        end
         return a.name < b.name
     end)
 
@@ -479,8 +1173,31 @@ function VM:HasPriceAddon()
     return false
 end
 
+-- Prices from the auction addons are remembered for 30s (missing prices for 5s): Ledger and
+-- Ranking value every entry, often the same item hundreds of times per refresh.
+local priceCache = {}
+local priceCacheCount = 0
+local PRICE_TTL, PRICE_MISS_TTL = 30, 5
+local LookupItemAHPrice
+
 function VM:GetItemAHPrice(itemID, itemLink)
     if not itemID or itemID == 0 then return nil end
+    local key = tostring(itemID) .. "|" .. tostring(itemLink or "")
+    local now = (GetTime and GetTime()) or 0
+    local hit = priceCache[key]
+    if hit and now < hit.untilT then
+        return hit.price or nil
+    end
+    local price = LookupItemAHPrice(itemID, itemLink)
+    if not hit then
+        priceCacheCount = priceCacheCount + 1
+        if priceCacheCount > 2000 then priceCache, priceCacheCount = {}, 1 end
+    end
+    priceCache[key] = { price = price or false, untilT = now + (price and PRICE_TTL or PRICE_MISS_TTL) }
+    return price
+end
+
+LookupItemAHPrice = function(itemID, itemLink)
 
     -- 1. TradeSkillMaster (TSM_API)
     if TSM_API and TSM_API.GetCustomPriceValueFromItemString then
@@ -531,6 +1248,32 @@ function VM:GetItemAHPrice(itemID, itemLink)
     return nil
 end
 
+-- Max stack size for an item (nil when the item is not cached yet)
+function VM:GetItemMaxStack(itemID, itemLink)
+    if not GetItemInfo then return nil end
+    local lookup = (tonumber(itemID) and tonumber(itemID) > 0) and tonumber(itemID) or itemLink
+    if not lookup then return nil end
+    local _, _, _, _, _, _, _, stack = GetItemInfo(lookup)
+    stack = tonumber(stack)
+    if stack and stack > 0 then return stack end
+    return nil
+end
+
+-- A single request may hold at most 6 stacks (the Trade window limit): 6 items for unstackable gear, 6 x stack size otherwise
+VM.MAX_REQUEST_STACKS = 6
+function VM:GetMaxRequestQty(itemID, itemLink)
+    local stack = self:GetItemMaxStack(itemID, itemLink)
+    if not stack then return nil end
+    return stack * VM.MAX_REQUEST_STACKS
+end
+
+-- Ledger & Ranking always value items at the current (live) AH price, so a withdrawal and a later
+-- return of the same item net to 0g. The value stored with a transaction is only a fallback when
+-- no current price is available.
+function VM:GetValuationMode()
+    return "live"
+end
+
 function VM:GetEffectiveLivePrice(itemID, itemLink, fallbackScanPrice)
     local livePrice = self:GetItemAHPrice(itemID, itemLink)
     if livePrice and livePrice > 0 then
@@ -542,38 +1285,78 @@ function VM:GetEffectiveLivePrice(itemID, itemLink, fallbackScanPrice)
     return 0
 end
 
+function VM:CalculateMemberTotalPrice(unitAHPrice, count, rule)
+    local qty = tonumber(count) or 1
+    if qty <= 0 then return 0 end
+    local mode = rule and rule.mode or "FREE"
+    if mode == "FREE" then
+        return 0
+    elseif mode == "PERCENT" then
+        local unit = tonumber(unitAHPrice) or 0
+        if unit <= 0 then return 0 end
+        local pct = tonumber(rule.percent) or 50
+        local rawTotal = unit * (pct / 100) * qty
+        return math.max(10000, math.floor((rawTotal + 5000) / 10000) * 10000)
+    else
+        return math.floor((tonumber(unitAHPrice) or 0) * qty)
+    end
+end
+
 function VM:FormatMoney(copper)
     if not copper then return "|cff777777N/A|r" end
     if copper == 0 then return "|cffaaaaaa0g|r" end
+    local isNeg = copper < 0
+    local absCopper = math.floor(math.abs(copper))
+    local prefix = isNeg and "-" or ""
     if GetCoinTextureString then
-        local ok, res = pcall(GetCoinTextureString, math.floor(copper))
-        if ok and res then return res end
+        local ok, res = pcall(GetCoinTextureString, absCopper)
+        if ok and res then return prefix .. res end
     end
-    local g = math.floor(copper / 10000)
-    local s = math.floor((copper % 10000) / 100)
-    local c = copper % 100
+    local g = math.floor(absCopper / 10000)
+    local s = math.floor((absCopper % 10000) / 100)
+    local c = absCopper % 100
     local txt = ""
     if g > 0 then txt = txt .. g .. "|cffffd700g|r " end
     if s > 0 or g > 0 then txt = txt .. s .. "|cffc0c0c0s|r " end
     txt = txt .. c .. "|cffcd7f32c|r"
-    return txt
+    return prefix .. txt
 end
 
 function VM:FormatMoneyShort(copper)
     if not copper or copper == 0 then return "0g" end
-    local g = math.floor(copper / 10000)
-    local s = math.floor((copper % 10000) / 100)
+    local isNeg = copper < 0
+    local absCopper = math.floor(math.abs(copper))
+    local prefix = isNeg and "-" or ""
+    local g = math.floor(absCopper / 10000)
+    local s = math.floor((absCopper % 10000) / 100)
     if g > 0 then
         if s > 0 and g < 100 then
-            return string.format("%dg %ds", g, s)
+            return string.format("%s%dg %ds", prefix, g, s)
         else
-            return string.format("%dg", g)
+            return string.format("%s%dg", prefix, g)
         end
     elseif s > 0 then
-        return string.format("%ds", s)
+        return string.format("%s%ds", prefix, s)
     else
-        return string.format("%dc", copper)
+        return string.format("%s%dc", prefix, absCopper)
     end
+end
+
+-- Plain-text currency string safe for SendChatMessage / whispers (no escape codes or textures)
+function VM:FormatMoneyPlain(copper)
+    if not copper or copper == 0 then return "0g" end
+    local isNeg = copper < 0
+    local absCopper = math.floor(math.abs(copper))
+    local prefix = isNeg and "-" or ""
+    local g = math.floor(absCopper / 10000)
+    local s = math.floor((absCopper % 10000) / 100)
+    local c = absCopper % 100
+    local parts = {}
+    if g > 0 then table.insert(parts, g .. "g") end
+    if s > 0 then table.insert(parts, s .. "s") end
+    if c > 0 and g == 0 then table.insert(parts, c .. "c") end
+    if #parts == 0 then return "0g" end
+    return prefix .. table.concat(parts, " ")
 end
 
 function VM:CalculateBankWealth()
@@ -591,7 +1374,7 @@ function VM:CalculateBankWealth()
 
         for _, tabIdx in ipairs(tabIndices) do
             local tabData = inv.tabs[tabIdx]
-            if tabData then
+            if tabData and tabData.isPurchased ~= false and self:IsTabPurchased(tabIdx) then
                 local tabItemCount = 0
                 local tabVal = 0
                 if tabData.items then
@@ -658,8 +1441,94 @@ function VM:ComputeRuleSignature(guildName, tabIdx, rule)
     return string.format("%x", hash)
 end
 
-function VM:SetTabRule(tabIndex, mode, percent)
+--------------------------------------------------------------------------------
+-- Guild Bank tab names: an officer suggests a name, the Guild Master approves it at the bank
+-- (renamed in the game when possible). Until the game shows the new name, Vault Manager uses it.
+--------------------------------------------------------------------------------
+local function ScannedTabName(i)
+    local t = VM.db and VM.db.inventory and VM.db.inventory.tabs and VM.db.inventory.tabs[i]
+    local n = t and t.name
+    return (n and n ~= "") and n or nil
+end
+
+function VM:GetTabDisplayName(i)
+    i = tonumber(i) or 1
+    local scanned = ScannedTabName(i)
+    local alias = self.db and self.db.tabAliases and self.db.tabAliases[i]
+    if alias and alias.name and alias.name ~= "" then
+        -- The game name changed since the approval (renamed in the game): the game name wins
+        if not scanned or scanned == alias.base or scanned == alias.name then
+            return alias.name
+        end
+    end
+    return scanned or ("Tab " .. i)
+end
+
+-- "Tab 2" for unnamed tabs, "Tab 2: Consumables" for named ones
+function VM:FormatTabLabel(i)
+    local name = self:GetTabDisplayName(i)
+    if name == ("Tab " .. tostring(i)) then return name end
+    return string.format("Tab %d: %s", tonumber(i) or 1, name)
+end
+
+function VM:GetPendingTabRename(i)
+    local p = self.db and self.db.tabRenames and self.db.tabRenames[tonumber(i) or 0]
+    return (p and p.name and p.name ~= "") and p or nil
+end
+
+-- Renaming Guild Bank tabs in the game is a Guild Master permission
+function VM:CanRenameBankTab(i)
+    if CanEditGuildTabInfo then
+        local ok, res = pcall(CanEditGuildTabInfo, i)
+        if ok and res ~= nil then return res and true or false end
+    end
+    return (IsGuildLeader and IsGuildLeader()) and true or false
+end
+
+function VM:ProposeTabRename(i, name)
     if not self:IsOfficer() then return end
+    i = tonumber(i)
+    if not i then return end
+    name = strtrim(tostring(name or "")):sub(1, 16)
+    self.db.tabRenames = self.db.tabRenames or {}
+    local now = time()
+    self.db.tabRenames[i] = { name = name, by = self:GetPlayerName(), at = now }
+    if self.Comms and self.Comms.BroadcastTabRename then self.Comms:BroadcastTabRename(i) end
+    if name == "" then
+        self:Print(string.format("Rename suggestion for Tab %d removed.", i))
+    else
+        self:Print(string.format("Suggested renaming Tab %d to \"%s\". The Guild Master is asked to approve it at the Guild Bank.", i, name))
+    end
+    if self.UI then self.UI:RefreshAll() end
+end
+
+-- Guild Master at the bank: approve (rename in the game, use the name in Vault Manager) or reject
+function VM:ResolveTabRename(i, approve)
+    local p = self:GetPendingTabRename(i)
+    if not p or not self:IsAdmin() then return end
+    local now = time()
+    if approve then
+        local scanned = ScannedTabName(i)
+        local renamed = false
+        if SetGuildBankTabInfo and GetGuildBankTabInfo then
+            local _, icon = GetGuildBankTabInfo(i)
+            renamed = pcall(SetGuildBankTabInfo, i, p.name, icon)
+        end
+        self.db.tabAliases = self.db.tabAliases or {}
+        self.db.tabAliases[i] = { name = p.name, base = scanned or ("Tab " .. i), at = now, by = self:GetPlayerName() }
+        if self.Comms and self.Comms.BroadcastTabAlias then self.Comms:BroadcastTabAlias(i) end
+        self:Print(string.format("Tab %d is now called \"%s\"%s.", i, p.name,
+            renamed and "" or " in Vault Manager (rename it in the Guild Bank tab settings to change it in the game too)"))
+    else
+        self:Print(string.format("Rename of Tab %d to \"%s\" rejected.", i, p.name))
+    end
+    self.db.tabRenames[i] = { name = "", by = self:GetPlayerName(), at = now }
+    if self.Comms and self.Comms.BroadcastTabRename then self.Comms:BroadcastTabRename(i) end
+    if self.UI then self.UI:RefreshAll() end
+end
+
+function VM:SetTabRule(tabIndex, mode, percent)
+    if not self:IsAdmin() then return end
     local pName = self:GetPlayerName()
     local pct = tonumber(percent) or 50
     local m = mode or "FREE"
@@ -709,7 +1578,7 @@ function VM:ValidateTabRules()
     if not IsInGuild() or GetNumGuildMembers() == 0 then return end
     self:UpdateRosterCache()
     local guildName = GetGuildInfo("player") or self:GetActiveGuildKey() or ""
-    local isLocalOfficer = self:IsOfficer()
+    local isLocalOfficer = self:IsAdmin()
 
     for i, rule in pairs(self.db.tabRules) do
         if rule then
@@ -728,7 +1597,8 @@ function VM:ValidateTabRules()
 
                     local foundInRoster = false
                     local isNonOfficer = false
-                    local rankIndex = self.db.rosterCache[cleanBy]
+                    local rKey = self:ResolveNameKey(self.db.rosterCache, cleanBy)
+                    local rankIndex = rKey and self.db.rosterCache[rKey] or nil
 
                     if rankIndex == nil then
                         local total = GetNumGuildMembers() or 0
@@ -749,7 +1619,7 @@ function VM:ValidateTabRules()
                     end
 
                     if foundInRoster and rankIndex ~= nil then
-                        if rankIndex > 1 and rankIndex ~= 0 then
+                        if not self:IsAdminRank(rankIndex) then
                             isNonOfficer = true
                         end
                     end
@@ -785,10 +1655,12 @@ function VM:ValidateTabRules()
     end
 end
 
+-- PENDING and APPROVED items still sitting in the bank are reserved, so nobody can request more than
+-- the bank actually holds; PREPARED items have already been withdrawn
 function VM:GetReservedCount(itemID, tabIndex)
     local reserved = 0
     for _, req in pairs(self.db.requests) do
-        if req.status == "APPROVED" and (req.itemID == itemID or req.itemName == itemID) then
+        if (req.status == "APPROVED" or req.status == "PENDING") and not req.isGoldRequest and (req.itemID == itemID or req.itemName == itemID) then
             if not tabIndex or req.tab == tabIndex then
                 reserved = reserved + (req.count or 0)
             end
@@ -921,12 +1793,30 @@ function VM:MergeGuildData(target, source)
     end
     target.roster = target.mains
 
-    -- 4. archivedMembers
+    -- 4. archivedMembers, memberClasses & rankNames
     target.archivedMembers = target.archivedMembers or {}
     if source.archivedMembers then
         for char, isArchived in pairs(source.archivedMembers) do
             if target.archivedMembers[char] == nil then
                 target.archivedMembers[char] = isArchived
+            end
+        end
+    end
+
+    target.memberClasses = target.memberClasses or {}
+    if source.memberClasses then
+        for char, token in pairs(source.memberClasses) do
+            if not target.memberClasses[char] then
+                target.memberClasses[char] = token
+            end
+        end
+    end
+
+    target.rankNames = target.rankNames or {}
+    if source.rankNames then
+        for rIdx, rName in pairs(source.rankNames) do
+            if not target.rankNames[rIdx] then
+                target.rankNames[rIdx] = rName
             end
         end
     end
@@ -1084,7 +1974,6 @@ function VM:SwitchGuildContext(triggerEvent)
     local pName = self:GetPlayerName()
     local charKey = pName
 
-    -- Clean up and normalize split character keys
     if pName ~= "" then
         for cKey, gKey in pairs(VaultManagerDB.charGuilds) do
             local cleanC = self:NormalizeName(cKey)
@@ -1105,7 +1994,6 @@ function VM:SwitchGuildContext(triggerEvent)
         end
     end
 
-    -- Automatically merge split guild buckets across VaultManagerDB.guilds
     self:MergeAllSplitBuckets()
 
     local liveGuildName = GetGuildInfo("player")
@@ -1118,7 +2006,6 @@ function VM:SwitchGuildContext(triggerEvent)
             guildKey = self:NormalizeGuildKey(gName)
         end
     else
-        -- Fall back to stored guild key for this character from VaultManagerDB.charGuilds
         local storedKey = self:GetStoredGuildKeyForPlayer()
         if storedKey and storedKey ~= "" then
             local gName = storedKey
@@ -1136,7 +2023,6 @@ function VM:SwitchGuildContext(triggerEvent)
     local isLoginEvent = (triggerEvent == "ADDON_LOADED" or triggerEvent == "PLAYER_LOGIN" or triggerEvent == "PLAYER_ENTERING_WORLD")
 
     if not guildKey or guildKey == "" then
-        -- Never treat GetGuildInfo("player") == nil during login as leaving a guild
         if not isLoginEvent and triggerEvent == "PLAYER_GUILD_UPDATE" and not IsInGuild() then
             if charKey ~= "" then
                 VaultManagerDB.charGuilds[charKey] = nil
@@ -1169,12 +2055,15 @@ function VM:SwitchGuildContext(triggerEvent)
                 mains = {},
                 roster = {},
                 rosterCache = {},
+                memberClasses = {},
+                rankNames = {},
                 archivedMembers = {},
                 dbEpoch = 1,
                 uiPrefs = VaultManagerDB.uiPrefs,
                 scanMetadata = { lastScan = 0, scannedBy = "", tabs = {} },
             }
             InitGuildSubTables(VM.db)
+            if self.Minimap and self.Minimap.SyncVisibility then self.Minimap:SyncVisibility() end
             if self.UI then self.UI:RefreshAll() end
             return
         end
@@ -1238,7 +2127,14 @@ function VM:SwitchGuildContext(triggerEvent)
 
     VM.db = VaultManagerDB.guilds[guildKey]
     InitGuildSubTables(VM.db)
+    self:InvalidateNameIndex()
     self:ValidateTabRules()
+    if self.Ledger and self.Ledger.CleanupDuplicates then
+        self.Ledger:CleanupDuplicates()
+    end
+    if self.Minimap and self.Minimap.SyncVisibility then
+        self.Minimap:SyncVisibility()
+    end
     if self.UI then self.UI:RefreshAll() end
 end
 
@@ -1251,12 +2147,72 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
     if cmd == "scan" then
         if VM.BankScanner then VM.BankScanner:ForceScan() end
         print("|cff00ccff[Vault Manager]|r Manual Guild Bank scan triggered.")
+    elseif cmd == "diag" then
+        local S = VM.BankScanner
+        local p = function(k, v) print(string.format("  %s: |cffffff00%s|r", k, tostring(v))) end
+        print("|cff00ccff[Vault Manager Diagnostics]|r")
+        p("Build", VM.BUILD or ("release " .. tostring(VM:GetAddonVersion())))
+        p("Item API", string.format("GetItemInfo %s, C_Item.GetItemInfo %s, GetItemInfoInstant %s, C_Item.RequestLoad %s, ChatEdit_InsertLink %s, ChatFrameUtil %s",
+            tostring(GetItemInfo ~= nil), tostring(C_Item ~= nil and C_Item.GetItemInfo ~= nil), tostring(GetItemInfoInstant ~= nil),
+            tostring(C_Item ~= nil and C_Item.RequestLoadItemDataByID ~= nil), tostring(ChatEdit_InsertLink ~= nil), tostring(ChatFrameUtil ~= nil)))
+        p("Bank open (detected)", S and S:IsBankOpen())
+        p("Bank open reason", S and S.bankOpenReason)
+        p("Last bank activity (s ago)", S and S.lastBankActivityAt and string.format("%.1f", GetTime() - S.lastBankActivityAt) or "never")
+        p("Scan state", S and S.scanState)
+        p("Withdrawing", VM.Fulfillment and VM.Fulfillment.isWithdrawing)
+        p("Officer / Admin / GM", tostring(VM:IsOfficer()) .. " / " .. tostring(VM:IsAdmin()) .. " / " .. tostring(VM:IsGuildMaster()))
+        local approver = VM.Comms and VM.Comms.GetEpochApprover and VM.Comms:GetEpochApprover()
+        p("Data epoch", string.format("%s (reset approved by %s)", tostring(VM.db and VM.db.dbEpoch), approver or "|cffff5555nobody stored|r"))
+        p("Player / canonical", VM:GetPlayerName() .. " / " .. VM:CanonicalActor(VM:GetPlayerName()))
+        p("Sync protocol", "v" .. tostring(VM.VERSION))
+        p("Tabs / money log index", tostring(GetNumGuildBankTabs and GetNumGuildBankTabs()) .. " / " .. tostring((MAX_GUILDBANK_TABS or 8) + 1))
+        p("Comms queue (high/low)", VM.Comms and VM.Comms.GetQueueSizes and string.format("%d/%d", VM.Comms:GetQueueSizes()) or "?")
+        if VM.Comms and VM.Comms.sendStats then
+            local st = VM.Comms.sendStats
+            local parts = {}
+            for cmd, n in pairs(st.byCmd) do parts[#parts + 1] = cmd .. " " .. n end
+            table.sort(parts)
+            local mins = (st.since > 0) and math.max(1, math.floor((time() - st.since) / 60)) or 0
+            p("Sync messages sent", string.format("%d in %d min (throttled %d): %s", st.sent, mins, st.throttled, table.concat(parts, ", ")))
+        end
+        if VM.Ledger and VM.Ledger.GetHeldCash then
+            p("Held member payments", VM:FormatMoneyPlain(VM.Ledger:GetHeldCash(VM:GetPlayerName())))
+        end
+    elseif cmd == "perf" then
+        if (args[2] or ""):lower() == "reset" then
+            VM:ResetPerf()
+            print("|cff00ccff[Vault Manager]|r Performance counters reset.")
+        else
+            VM:PrintPerf()
+        end
     elseif cmd == "debug" then
         print("|cff00ccff[Vault Manager Debug Log (last 15)]|r")
         local startIdx = math.max(1, #VM.debugLog - 14)
         for i = startIdx, #VM.debugLog do
             print("  " .. VM.debugLog[i])
         end
+    elseif cmd == "reset" then
+        if VM.db and VM.db.uiPrefs then
+            VM.db.uiPrefs.uiScale = 1.0
+            VM.db.uiPrefs.windowPos = nil
+            VM.db.uiPrefs.showMinimap = true
+        end
+        if VM.Minimap and VM.Minimap.ResetPosition then
+            VM.Minimap:ResetPosition()
+        end
+        local f = _G["VaultManagerMainFrame"]
+        if f then
+            f:SetScale(1.0)
+            f:ClearAllPoints()
+            f:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+            if not f:IsShown() then
+                f:Show()
+            end
+        end
+        if VM.UI and VM.UI.RefreshAll then
+            VM.UI:RefreshAll()
+        end
+        print("|cff00ccff[Vault Manager]|r UI scale, window position, and minimap button reset.")
     elseif cmd == "resetlocal" then
         if VM.db then
             VM.db.inventory = { lastScan = 0, scannedBy = "", tabs = {} }
@@ -1269,26 +2225,12 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
         print("|cff00ccff[Vault Manager]|r Local cache reset. (Not broadcasted to guild).")
         if VM.UI then VM.UI:RefreshAll() end
     elseif cmd == "resetguild" then
-        if not VM:IsOfficer() then
-            print("|cffff4444[Vault Manager]|r Only officers or Guild Master can perform a guild-wide reset.")
-            return
+        -- Same two-step flow as Settings: typed confirmation, then Guild Master approval
+        if VM.UI and VM.UI.ShowResetGuildConfirm then
+            VM.UI:ShowResetGuildConfirm()
+        else
+            VM:RequestGuildReset()
         end
-        if VM.db then
-            VM.db.dbEpoch = (VM.db.dbEpoch or 1) + 1
-            VM.db.inventory = { lastScan = 0, scannedBy = "", tabs = {} }
-            VM.db.vault = VM.db.inventory
-            VM.db.ledger = {}
-            VM.db.processedBankLogs = {}
-            VM.db.requests = {}
-            VM.db.fulfillments = VM.db.requests
-            VM.db.tabRules = {}
-            VM.db.mains = {}
-            VM.db.roster = VM.db.mains
-        end
-        if VM.Comms then VM.Comms:BroadcastEpoch() end
-        local epoch = (VM.db and VM.db.dbEpoch) or 1
-        print("|cff00ccff[Vault Manager]|r Guild-wide reset performed (Epoch " .. epoch .. "). Broadcasted to guild.")
-        if VM.UI then VM.UI:RefreshAll() end
     else
         if VM.UI then VM.UI:Toggle() end
     end
@@ -1297,32 +2239,29 @@ end
 local guildEventFrame = CreateFrame("Frame")
 guildEventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 guildEventFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
-guildEventFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
 guildEventFrame:SetScript("OnEvent", function(_, event)
-    if event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_GUILD_UPDATE" or event == "GUILD_ROSTER_UPDATE" then
-        if event == "PLAYER_ENTERING_WORLD" or event == "GUILD_ROSTER_UPDATE" then
-            VM:UpdateRosterCache()
-        end
-        if event == "PLAYER_GUILD_UPDATE" then
-            if VM.SwitchGuildContext then
-                VM:SwitchGuildContext(event)
-            end
-        end
-        if C_Timer and C_Timer.After then
-            C_Timer.After(0.5, function()
-                VM:UpdateRosterCache()
-                if VM.SwitchGuildContext then
-                    VM:SwitchGuildContext(event)
-                end
-            end)
-        else
+    if event == "PLAYER_ENTERING_WORLD" then
+        VM:UpdateRosterCache()
+    end
+    if event == "PLAYER_GUILD_UPDATE" and VM.SwitchGuildContext then
+        VM:SwitchGuildContext(event)
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0.5, function()
             VM:UpdateRosterCache()
             if VM.SwitchGuildContext then
                 VM:SwitchGuildContext(event)
             end
+        end)
+    else
+        VM:UpdateRosterCache()
+        if VM.SwitchGuildContext then
+            VM:SwitchGuildContext(event)
         end
     end
 end)
+
+local rosterUpdatePending = false
 
 local initFrame = CreateFrame("Frame")
 initFrame:RegisterEvent("ADDON_LOADED")
@@ -1349,22 +2288,24 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
         end
 
         -- v1.3.0 Migration: Purge duplicate Guild Bank log entries sharing same tab, type, player, item/gold, count, and calendar day
-        if VM.db.ledger then
-            local seenLogs = {}
-            for id, tx in pairs(VM.db.ledger) do
-                -- Gold is excluded: this signature ignores the amount, so it deleted every
-                -- same-day gold entry after the first. Gold log imports dedupe themselves.
-                if tx and tx.timestamp and tx.itemLink ~= "GOLD" then
-                    local dayKey = date("%Y-%m-%d", tx.timestamp)
-                    local itemKey = (tx.itemID and tx.itemID > 0) and tostring(tx.itemID) or tostring(tx.itemLink or "GOLD")
-                    local sig = string.format("%s:%s:%s:%s:%s:%s", tostring(tx.tab or 1), tostring(tx.type or "IN"), tostring(tx.player or ""), itemKey, tostring(tx.count or 1), dayKey)
-                    if seenLogs[sig] then
-                        VM.db.ledger[id] = nil
-                    else
-                        seenLogs[sig] = id
+        if not VM.db.migrationVersion or VM.db.migrationVersion < 130 then
+            if VM.db.ledger then
+                local seenLogs = {}
+                for id, tx in pairs(VM.db.ledger) do
+                    if tx and tx.timestamp then
+                        local dayKey = date("%Y-%m-%d", tx.timestamp)
+                        local isGold = (tx.itemID == 0 or tx.itemLink == "GOLD")
+                        local itemKey = isGold and ("GOLD:" .. tostring((tx.unitPriceAtTime or 0) * (tx.count or 1))) or ((tx.itemID and tx.itemID > 0) and tostring(tx.itemID) or tostring(tx.itemLink or "GOLD"))
+                        local sig = string.format("%s:%s:%s:%s:%s:%s", tostring(tx.tab or 1), tostring(tx.type or "IN"), tostring(tx.player or ""), itemKey, tostring(tx.count or 1), dayKey)
+                        if seenLogs[sig] then
+                            VM.db.ledger[id] = nil
+                        else
+                            seenLogs[sig] = id
+                        end
                     end
                 end
             end
+            VM.db.migrationVersion = 130
         end
 
         -- v1.3.1 Migration (v131): Purge duplicate Guild Bank entries within 48-hour rolling window, keeping earliest entry
@@ -1373,7 +2314,8 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
                 local groups = {}
                 for id, tx in pairs(VM.db.ledger) do
                     if tx and tx.type == "IN" and tx.timestamp then
-                        local itemKey = (tx.itemID and tx.itemID > 0) and tostring(tx.itemID) or tostring(tx.itemLink or tx.itemName or "GOLD")
+                        local isGold = (tx.itemID == 0 or tx.itemLink == "GOLD")
+                        local itemKey = isGold and ("GOLD:" .. tostring((tx.unitPriceAtTime or 0) * (tx.count or 1))) or ((tx.itemID and tx.itemID > 0) and tostring(tx.itemID) or tostring(tx.itemLink or tx.itemName or "GOLD"))
                         local groupKey = string.format("%s:%s:%s:%s:%d", tostring(tx.tab or 1), tostring(tx.type), tostring(tx.player or ""), itemKey, tonumber(tx.count or 1))
                         groups[groupKey] = groups[groupKey] or {}
                         table.insert(groups[groupKey], { id = id, tx = tx })
@@ -1401,6 +2343,11 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
             end
             VM.db.migrationVersion = 131
         end
+
+        -- 48-hour rolling ledger duplication cleanup across all transaction types
+        if VM.Ledger and VM.Ledger.CleanupDuplicates then
+            VM.Ledger:CleanupDuplicates()
+        end
     elseif event == "PLAYER_LOGIN" then
         if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
             C_ChatInfo.RegisterAddonMessagePrefix(VM.PREFIX)
@@ -1409,6 +2356,20 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
         end
 
         VM:SwitchGuildContext("PLAYER_LOGIN")
+        if VM.Ledger and VM.Ledger.CleanupDuplicates then
+            VM.Ledger:CleanupDuplicates()
+        end
+        -- Officers: book a tab purchase only once (also cleans up older double entries)
+        if C_Timer and C_Timer.After then
+            C_Timer.After(20, function()
+                if VM.db and VM.Ledger and VM.Ledger.MergeTabPurchaseDuplicates then
+                    pcall(function() VM.Ledger:MergeTabPurchaseDuplicates() end)
+                end
+                if VM.db and VM.Ledger and VM.Ledger.ReconcileHeldDeposits then
+                    pcall(function() VM.Ledger:ReconcileHeldDeposits() end)
+                end
+            end)
+        end
 
         if IsInGuild() then
             if C_GuildInfo and C_GuildInfo.GuildRoster then
@@ -1421,16 +2382,38 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
         VM.BankScanner:Init()
         VM.Comms:Init()
         VM.Fulfillment:Init()
+        if VM.Needs then VM.Needs:Init() end
         VM.UI:Init()
+        pcall(function() VM:InstallPerfProbes() end)
 
         if VM.Ledger and VM.Ledger.CompactMonthlyHistory then
             VM.Ledger:CompactMonthlyHistory()
         end
 
-        print("|cff00ccff[Vault Manager]|r Loaded. Type |cffffff00/vm|r to open.")
+        if VM.BUILD then
+            print("|cff00ccff[Vault Manager]|r Loaded (build " .. tostring(VM.BUILD) .. "). Type |cffffff00/vm|r to open.")
+        end
     elseif event == "GUILD_ROSTER_UPDATE" then
-        VM:UpdateRosterCache()
-        VM:ValidateTabRules()
-        if VM.UI then VM.UI:RefreshAll() end
+        if not rosterUpdatePending then
+            rosterUpdatePending = true
+            local function HandleRosterUpdate()
+                rosterUpdatePending = false
+                if VM.isUnguilded and IsInGuild() and VM.SwitchGuildContext then
+                    VM:SwitchGuildContext("GUILD_ROSTER_UPDATE")
+                end
+                VM:UpdateRosterCache()
+                VM:ValidateTabRules()
+                VM:SyncOfficerRanksFromGame()
+                local f = _G["VaultManagerMainFrame"]
+                if f and f:IsShown() and VM.UI then
+                    VM.UI:RefreshAll()
+                end
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.5, HandleRosterUpdate)
+            else
+                HandleRosterUpdate()
+            end
+        end
     end
 end)

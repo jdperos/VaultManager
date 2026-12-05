@@ -11,7 +11,9 @@ ignore:
   - .github
   - .gitignore
   - CHANGELOG.md
+  - CLAUDE.md
   - GEMINI.md
+  - tests
   - README.md
   - "*.bak"
   - "*.tmp"

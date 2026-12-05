@@ -2,31 +2,11 @@ local _, VM = ...
 VM.Ranking = {}
 local Ranking = VM.Ranking
 
+-- Single valuation path shared with the Ledger (voided pairs, TRANSFER deposits, FFA/WRITE_OFF at
+-- 100% AH, discounted member price on % of AH tabs) so Ranking can never diverge from Ledger totals.
 function Ranking:GetTransactionValuation(tx, priceMode)
-    if tx.voided or tx.netValue == 0 or tx.tag == "[RETURNED]" then
-        return 0
-    end
-    if tx.itemID == 0 or tx.itemLink == "GOLD" then
-        return (tx.unitPriceAtTime or 0) * (tx.count or 1)
-    end
-    if tx.type == "OUT" then
-        if tx.chargedUnitPrice ~= nil and tx.chargedUnitPrice >= 0 then
-            return tx.chargedUnitPrice * (tx.count or 1)
-        elseif tx.priceMode == "PERCENT" then
-            local base = (tx.unitPriceAtTime and tx.unitPriceAtTime > 0) and tx.unitPriceAtTime or (VM:GetEffectiveLivePrice(tx.itemID, tx.itemLink, tx.unitPriceAtTime) or 0)
-            return math.floor(base * ((tx.pricePercent or 50) / 100)) * (tx.count or 1)
-        end
-    end
-
-    local mode = priceMode or (VM.db and VM.db.uiPrefs and VM.db.uiPrefs.rankingPriceMode) or "live"
-    local unitVal = 0
-    if mode == "locked" then
-        unitVal = (tx.unitPriceAtTime and tx.unitPriceAtTime > 0) and tx.unitPriceAtTime or (VM:GetEffectiveLivePrice(tx.itemID, tx.itemLink, tx.unitPriceAtTime) or 0)
-    else -- "live"
-        local livePrice = VM:GetEffectiveLivePrice(tx.itemID, tx.itemLink, tx.unitPriceAtTime) or 0
-        unitVal = (livePrice > 0) and livePrice or (tx.unitPriceAtTime or 0)
-    end
-    return unitVal * (tx.count or 0)
+    if not tx then return 0 end
+    return VM.Ledger:GetTransactionValue(tx)
 end
 
 local function MatchesPeriod(txTimestamp, period)
@@ -49,7 +29,7 @@ end
 
 function Ranking:GetRankingData(sortMode, sortDir, priceMode, periodFilter, hideOfficers, showLegacy)
     if not VM.db then return {} end
-    local pMode = priceMode or VM.db.uiPrefs.rankingPriceMode or "live"
+    local pMode = VM:GetValuationMode()
     local sMode = sortMode or VM.db.uiPrefs.rankingSortBy or "net"
     local sDir = sortDir or VM.db.uiPrefs.rankingSortDir or "desc"
     local period = periodFilter or VM.db.uiPrefs.rankingPeriod or "ALL"
@@ -60,8 +40,17 @@ function Ranking:GetRankingData(sortMode, sortDir, priceMode, periodFilter, hide
     local groups = {}
 
     for _, tx in pairs(VM.db.ledger) do
-        if not tx.deleted and (includeFFA or not tx.isFFA) and MatchesPeriod(tx.timestamp, period) then
-            local key = (tx.player == "UNATTRIBUTED") and "UNATTRIBUTED" or VM:GetMainFor(tx.player)
+        local isGold = (tx.itemID == 0 or tx.itemLink == "GOLD")
+        local isFFA = (tx.isFFA == true) or (tx.priceMode == "FREE")
+        if not tx.deleted and (includeFFA or not isFFA or isGold) and MatchesPeriod(tx.timestamp, period) then
+            local pNorm = VM:NormalizeName(tx.player)
+            local key
+            if pNorm == "UNATTRIBUTED" or pNorm == "GUILD" then
+                key = pNorm
+            else
+                key = VM:GetMainFor(pNorm)
+            end
+
             if not groups[key] then
                 groups[key] = {
                     mainName = key,
@@ -85,12 +74,12 @@ function Ranking:GetRankingData(sortMode, sortDir, priceMode, periodFilter, hide
                 groups[key].totalItemsIn = groups[key].totalItemsIn + (tx.itemsIn or 0)
             elseif tx.type == "OUT" then
                 groups[key].totalWithdrawn = groups[key].totalWithdrawn + val
-                if tx.itemID == 0 or tx.itemLink == "GOLD" then
+                if isGold then
                     groups[key].totalGoldOut = (groups[key].totalGoldOut or 0) + val
                 end
             else
                 groups[key].totalContributed = groups[key].totalContributed + val
-                if tx.itemID == 0 or tx.itemLink == "GOLD" then
+                if isGold then
                     groups[key].totalGoldIn = groups[key].totalGoldIn + val
                 else
                     groups[key].totalItemsIn = groups[key].totalItemsIn + val
@@ -103,7 +92,7 @@ function Ranking:GetRankingData(sortMode, sortDir, priceMode, periodFilter, hide
 
     local ranked = {}
     for _, grp in pairs(groups) do
-        if grp.mainName ~= "UNATTRIBUTED" then
+        if grp.mainName ~= "UNATTRIBUTED" and grp.mainName ~= "GUILD" then
             local isOfficer = VM:IsOfficerName(grp.mainName)
             if not hideOff or not isOfficer then
                 if showLeg or not grp.isLegacy then
@@ -146,7 +135,6 @@ function Ranking:GetRankingData(sortMode, sortDir, priceMode, periodFilter, hide
             end
         end
 
-        -- Deterministic tie-breaker: Contributed desc, then Name asc
         if a.totalContributed ~= b.totalContributed then
             return a.totalContributed > b.totalContributed
         end
