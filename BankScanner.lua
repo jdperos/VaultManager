@@ -1854,11 +1854,20 @@ function BankLog:AddMissing(key, amount, member)
         end
     else
         local itemID = tonumber(key) or 0
-        local name, link = ItemDisplayName(key), nil
-        if itemID > 0 and GetItemInfo then
-            local n, l = GetItemInfo(itemID)
-            name, link = n or name, l
+        local name, link = nil, nil
+        -- The bank holds the item (or held it): its scanned name and link need no item cache
+        for _, tab in pairs((VM.db.inventory and VM.db.inventory.tabs) or {}) do
+            for _, it in pairs(tab.items or {}) do
+                if type(it) == "table" and tonumber(it.itemID) == itemID and itemID > 0 then
+                    name, link = name or it.name, link or it.link or it.itemLink
+                end
+            end
         end
+        if itemID > 0 and GetItemInfo and not (name and link) then
+            local n, l = GetItemInfo(itemID)
+            name, link = name or n, link or l
+        end
+        name = name or ItemDisplayName(key)
         link = link or ("[" .. tostring(name) .. "]")
         if amount > 0 then
             tx = VM:WithTxId(id, function() return VM.Ledger:RecordDeposit(who, itemID, link, amount, "BANK_LOG", now, 1, false) end)
