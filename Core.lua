@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 9
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = nil
+VM.BUILD = "1.6.2-jdp.3 (2026-12-05)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -556,9 +556,33 @@ function VM:GetInstallId()
     return id
 end
 
--- Id for an entry imported from the bank log; the suffix names the installation that imported it
+-- Id for an entry imported from the bank log; the suffix names the installation that imported it.
+-- While the bank log mirror books a line, the id is the line's own (VM:WithTxId).
 function VM:NewLogTxId(prefix)
+    local forced = self:TakePendingTxId()
+    if forced then return forced end
     return string.format("%s_%d_%d_i%s", prefix, time(), math.random(1000, 99999), self:GetInstallId())
+end
+
+-- Run fn so that the first Ledger entry it creates gets the given id (used for bank log lines, whose
+-- entry id is derived from the line's position: the same line gets the same id on every client)
+function VM:WithTxId(id, fn)
+    self.pendingTxId = id
+    local ok, a, b = pcall(fn)
+    self.pendingTxId = nil
+    if not ok then error(a, 0) end
+    return a, b
+end
+
+function VM:TakePendingTxId()
+    local id = self.pendingTxId
+    self.pendingTxId = nil
+    return id
+end
+
+-- Entry ids of bank log lines: "L<anchor>_<stream>_<position>" (see BankLog in BankScanner.lua)
+function VM:IsLineTxId(id)
+    return type(id) == "string" and id:match("^L%w+_%u%w*_%-?%d+$") ~= nil
 end
 
 local function InstallOf(tx)
@@ -836,6 +860,7 @@ function VM:WipeGuildData()
     self.db.scanMetadata = self.db.inventory
     self.db.ledger = {}
     self.db.txAliases = {}
+    self.db.bankLog = nil
     self.db.processedBankLogs = {}
     self.db.requests = {}
     self.db.fulfillments = self.db.requests
@@ -2311,18 +2336,22 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
             VM.db.inventory = { lastScan = 0, scannedBy = "", tabs = {} }
             VM.db.vault = VM.db.inventory
             VM.db.ledger = {}
+            VM.db.txAliases = {}
+            VM.db.bankLog = nil
             VM.db.processedBankLogs = {}
             VM.db.requests = {}
             VM.db.fulfillments = VM.db.requests
         end
         print("|cff00ccff[Vault Manager]|r Local cache reset. (Not broadcasted to guild).")
         if VM.UI then VM.UI:RefreshAll() end
-    elseif cmd == "deleted" then
-        -- List Ledger entries officers deleted recently, numbered for /vm restore
+    elseif cmd == "bankcheck" then
+        if VM.UI and VM.UI.OpenBankCheck then VM.UI:OpenBankCheck() end
+    elseif cmd == "hidden" or cmd == "deleted" then
+        -- List Ledger entries officers hid recently, numbered for /vm restore (also: Ledger > Show hidden)
         local hours = tonumber(args[2]) or 24
         local list = VM.Ledger:GetRecentlyDeleted(hours)
         VM.lastDeletedList = list
-        print(string.format("|cff00ccff[Vault Manager]|r %d Ledger entries deleted in the last %d hours:", #list, hours))
+        print(string.format("|cff00ccff[Vault Manager]|r %d Ledger entries hidden in the last %d hours:", #list, hours))
         for i, tx in ipairs(list) do
             local what
             if tx.itemLink == "GOLD" or tx.itemID == 0 then
@@ -2330,7 +2359,7 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
             else
                 what = string.format("%dx %s", tonumber(tx.count) or 1, tx.itemName or "?")
             end
-            print(string.format("  |cffffff00%d.|r %s %s %s: %s |cff999999(deleted %s)|r", i,
+            print(string.format("  |cffffff00%d.|r %s %s %s: %s |cff999999(hidden %s)|r", i,
                 date("%d/%m %H:%M", tx.timestamp or 0), tx.type or "?", tostring(tx.player), what,
                 date("%d/%m %H:%M", tx.updatedAt or 0)))
         end
@@ -2343,11 +2372,11 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
         if not VM:IsOfficer() then
             print("|cff00ccff[Vault Manager]|r Only officers can restore Ledger entries.")
         elseif not tx then
-            print("|cff00ccff[Vault Manager]|r Run |cffffff00/vm deleted|r first, then |cffffff00/vm restore <number>|r.")
+            print("|cff00ccff[Vault Manager]|r Run |cffffff00/vm hidden|r first, then |cffffff00/vm restore <number>|r.")
         elseif VM.Ledger:RestoreTransaction(tx.id) then
             print(string.format("|cff00ccff[Vault Manager]|r Restored entry %d (%s %s).", n, tx.type or "?", tx.itemName or ""))
         else
-            print("|cff00ccff[Vault Manager]|r That entry is no longer deleted.")
+            print("|cff00ccff[Vault Manager]|r That entry is no longer hidden.")
         end
     elseif cmd == "resetguild" then
         -- Same two-step flow as Settings: typed confirmation, then Guild Master approval

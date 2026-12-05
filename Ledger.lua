@@ -24,6 +24,8 @@ function Ledger:GetGuildCategoryLabel(cat)
 end
 
 local function GenerateTxID(prefix)
+    local forced = VM.TakePendingTxId and VM:TakePendingTxId()
+    if forced then return forced end
     return string.format("%s_%d_%d", prefix, time(), math.random(10000, 99999))
 end
 
@@ -1669,7 +1671,7 @@ function Ledger:CleanupDuplicates()
     -- current rules, so entries an older, wider rule took for copies come back.
     local restored = 0
     for _, tx in pairs(VM.db.ledger) do
-        if tx and tx.dupOf and tx.deleted then
+        if tx and tx.dupOf and tx.deleted and not tx.lineDup then
             tx.deleted = false
             tx.dupOf = nil
             restored = restored + 1
@@ -1712,7 +1714,9 @@ function Ledger:CleanupDuplicates()
                 if not entry.tx.deleted then
                     for _, k in ipairs(kept) do
                         local gap = math.abs((entry.tx.timestamp or 0) - (k.tx.timestamp or 0))
-                        if not VM:SameScanner(k.tx, entry.tx) and not VM:AbsorbedFrom(k.absorbed, entry.tx)
+                        -- Two bank log line entries are exact identities: never copies of each other
+                        local bothLines = VM:IsLineTxId(k.tx.id) and VM:IsLineTxId(entry.tx.id)
+                        if not bothLines and not VM:SameScanner(k.tx, entry.tx) and not VM:AbsorbedFrom(k.absorbed, entry.tx)
                             and gap <= VM:LogCopyTolerance(entry.tx, k.tx) and (not bestGap or gap < bestGap) then
                             dupOf, bestGap = k, gap
                         end

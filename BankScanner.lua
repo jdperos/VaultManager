@@ -1196,21 +1196,846 @@ function Scanner:ScanBank()
     return uniqueItemsCount
 end
 
+--------------------------------------------------------------------------------
+-- Bank log mirror
+-- The Guild Bank log is an ordered list per tab (plus one for gold) of which the game shows only the
+-- newest lines (25), each with a whole-hour age and no id. Every client keeps a mirror of the lines it
+-- has learned, numbered by position, and shares it (BLOG messages). A scan lines the visible log up
+-- against the mirror like a diff (longest consistent overlap): the lines past the overlap are new.
+-- Identical stacks are told apart by their position, not guessed from their time.
+-- A line's Ledger entry id is built from its position ("L<anchor>_<stream>_<pos>"), so every client
+-- that books the same line creates the same entry, and a hide or reassignment applies everywhere.
+-- Two clients that start a numbering independently (no shared lines yet) get two anchors; once their
+-- lines meet, the numberings are lined up exactly and the later anchor's copies are hidden.
+--------------------------------------------------------------------------------
+local BankLog = {}
+VM.BankLog = BankLog
+
+local MIN_SEGMENT_OVERLAP = 3        -- lines two numberings must share before they are merged
+local KEEP_SECONDS = 60 * 86400      -- recorded lines are kept (and re-shared) this long
+
+local function ServerNow() return (GetServerTime and GetServerTime()) or time() end
+
+function BankLog:Store()
+    local db = VM.db
+    if not db then return nil end
+    db.bankLog = db.bankLog or {}
+    local s = db.bankLog
+    s.streams = s.streams or {}                       -- [stream] = { [anchor] = segment }
+    s.totals = s.totals or { items = {}, gold = 0 }   -- net bank movement of all lines learned
+    s.baseline = s.baseline or { items = {}, gold = 0 } -- stock accepted as "already in the bank"
+    s.lineDups = s.lineDups or {}                     -- entry id -> id it duplicates (local)
+    s.maxAt = s.maxAt or 0                            -- newest record time (sync)
+    s.maxLineAt = s.maxLineAt or 0                    -- newest record time of real log lines
+    s.addSeq = s.addSeq or 0
+    return s
+end
+
+function BankLog:Segments(stream)
+    local s = self:Store()
+    if not s then return {} end
+    s.streams[stream] = s.streams[stream] or {}
+    return s.streams[stream]
+end
+
+local function NewAnchor()
+    local chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    local t = {}
+    for i = 1, 6 do
+        local n = math.random(1, 36)
+        t[i] = chars:sub(n, n)
+    end
+    return table.concat(t)
+end
+
+function BankLog:LineId(anchor, stream, pos)
+    return string.format("L%s_%s_%d", anchor, stream, pos)
+end
+
+-- Client-independent identity of a log line: kind, the name as the log shows it, item and count.
+-- Item lines: kind D(eposit) W(ithdraw) V (move) O(ther); gold lines: D W R(epair) B(uy tab) O.
+function BankLog:ItemKey(kind, name, itemID, itemName, count)
+    local item = ((tonumber(itemID) or 0) > 0) and tostring(itemID) or ("n:" .. tostring(itemName or "?"):lower())
+    return string.format("%s|%s|%s|%d", kind, VM:NormalizeName(name or ""), item, tonumber(count) or 0)
+end
+
+function BankLog:MoneyKey(kind, name, copper)
+    return string.format("%s|%s|GOLD|%d", kind, VM:NormalizeName(name or ""), tonumber(copper) or 0)
+end
+
+local function ParseKey(k)
+    local kind, name, item, n = tostring(k or ""):match("^(%u)|(.-)|(.-)|(%-?%d+)$")
+    return kind, name, item, tonumber(n) or 0
+end
+
+-- Signed effect of a line on the bank's contents (item key or "GOLD", amount)
+local function Movement(k)
+    local kind, _, item, n = ParseKey(k)
+    if not kind then return nil, 0 end
+    if item == "GOLD" then
+        if kind == "D" then return item, n end
+        if kind == "W" or kind == "R" or kind == "B" then return item, -n end
+        return item, 0
+    end
+    if kind == "D" then return item, n end
+    if kind == "W" then return item, -n end
+    return item, 0
+end
+
+local function TimesMatch(a, b, now)
+    a, b = tonumber(a) or 0, tonumber(b) or 0
+    return math.abs(a - b) <= VM:LogLineTolerance(math.min(a, b), now)
+end
+
+function BankLog:CountLine(rec, sign)
+    local s = self:Store()
+    local item, n = Movement(rec.k)
+    if not item or n == 0 then return end
+    if item == "GOLD" then
+        s.totals.gold = (s.totals.gold or 0) + sign * n
+    else
+        s.totals.items[item] = (s.totals.items[item] or 0) + sign * n
+    end
+end
+
+function BankLog:Touch(rec, stream)
+    local s = self:Store()
+    local a = tonumber(rec.a) or 0
+    if a > s.maxAt then s.maxAt = a end
+    if stream ~= "ADD" and a > s.maxLineAt then s.maxLineAt = a end
+end
+
+local function Extend(seg, pos)
+    seg.lo = seg.lo and math.min(seg.lo, pos) or pos
+    seg.head = seg.head and math.max(seg.head, pos) or pos
+end
+
+local function CountRecs(seg)
+    local n = 0
+    for _ in pairs(seg.lines) do n = n + 1 end
+    return n
+end
+
+-- Net bank movement of the snapshot lines from index first on (the lines a candidate calls new)
+local function MovesFrom(snap, first)
+    local moves = {}
+    for i = math.max(1, first), #snap do
+        local item, n = Movement(snap[i].k)
+        if item and n ~= 0 then moves[item] = (moves[item] or 0) + n end
+    end
+    return moves
+end
+
+-- How far a candidate's new lines are from the change the bank's contents actually showed
+-- (residual: item key or "GOLD" -> change not yet explained by other logs in this scan)
+local function MovesMismatch(moves, residual, snap)
+    local items = {}
+    for _, line in ipairs(snap) do
+        local item = Movement(line.k)
+        if item then items[item] = true end
+    end
+    local miss = 0
+    for item in pairs(items) do
+        miss = miss + math.abs((moves[item] or 0) - (residual[item] or 0))
+    end
+    return miss
+end
+
+-- Position of snap[1] where the visible log lines up with a segment: every line the segment knows at
+-- those positions has the same key and a compatible time, and at least one does.
+-- Several positions fit only where the overlap is all repeats of the same lines (e.g. [A] known,
+-- [A, A] visible: one new A, or an older A never seen; or 25 identical stacks in a row). Then:
+-- 1. the fewest lines older than anything known (the log only grows at the new end, and the mirror
+--    recorded everything that was visible),
+-- 2. the new lines that explain the change in the bank's contents since the last scan (residual),
+-- 3. the fewest new lines.
+-- Returns the position, its overlap and the movement of its new lines.
+function BankLog:AlignSnapshot(seg, snap, now, residual)
+    local n = #snap
+    if n == 0 or not seg.head then return nil end
+    local best = nil
+    for o = seg.head, seg.lo - n + 1, -1 do
+        local ov, ok = 0, true
+        for i = 1, n do
+            local rec = seg.lines[o + i - 1]
+            if rec then
+                if rec.k ~= snap[i].k or not TimesMatch(rec.t, snap[i].t, now) then
+                    ok = false
+                    break
+                end
+                ov = ov + 1
+            end
+        end
+        if ok and ov > 0 then
+            local cand = {
+                o = o, ov = ov,
+                below = math.max(0, seg.lo - o),
+                new = math.max(0, o + n - 1 - seg.head),
+            }
+            cand.moves = MovesFrom(snap, seg.head - o + 2)
+            cand.miss = residual and MovesMismatch(cand.moves, residual, snap) or 0
+            if not best
+                or cand.below < best.below
+                or (cand.below == best.below and (cand.miss < best.miss
+                    or (cand.miss == best.miss and cand.new < best.new))) then
+                best = cand
+            end
+        end
+    end
+    if not best then return nil end
+    return best.o, best.ov, best.moves
+end
+
+-- Records a visible log (snap: oldest first, each { k = key, t = time }) in the mirror.
+-- isCovered(i): only used when the log matches nothing recorded yet (first scan, or more lines
+-- passed than the log shows) - true when older Ledger entries already account for line i.
+-- residual (optional): change in the bank's contents since the last scan that no log explained yet
+-- (item key or "GOLD" -> amount); used to settle repeats and reduced by the new lines found here.
+-- Returns newLines (to be booked by the caller: { i, stream, anchor, pos, id, rec }) and recorded
+-- (every line recorded now, to be shared once booked).
+function BankLog:Ingest(stream, snap, now, isCovered, residual)
+    local newLines, recorded = {}, {}
+    if not self:Store() or #snap == 0 then return newLines, recorded end
+    local segs = self:Segments(stream)
+    local bestAnchor, bestO, bestOv, bestMoves = nil, nil, 0, nil
+    for anchor, seg in pairs(segs) do
+        local o, ov, moves = self:AlignSnapshot(seg, snap, now, residual)
+        if o and (ov > bestOv or (ov == bestOv and bestAnchor and anchor < bestAnchor)) then
+            bestAnchor, bestO, bestOv, bestMoves = anchor, o, ov, moves
+        end
+    end
+    if residual and bestMoves then
+        for item, n in pairs(bestMoves) do residual[item] = (residual[item] or 0) - n end
+    end
+
+    local anchor, seg, o, unaligned
+    if bestAnchor then
+        anchor, seg, o = bestAnchor, segs[bestAnchor], bestO
+    else
+        anchor = NewAnchor()
+        while segs[anchor] do anchor = NewAnchor() end
+        seg = { lines = {} }
+        segs[anchor] = seg
+        o, unaligned = 1, true
+        VM:LogDebug(string.format("BankLog: %s starts numbering %s (%d lines)", stream, anchor, #snap))
+    end
+
+    local knownHead = seg.head
+    for i, line in ipairs(snap) do
+        local pos = o + i - 1
+        if not seg.lines[pos] then
+            local rec = { k = line.k, t = line.t, a = now }
+            local id = self:LineId(anchor, stream, pos)
+            if VM.db.ledger[id] then
+                rec.x, rec.s = id, "new"     -- another client already booked this line
+            elseif (knownHead and pos <= knownHead) or (unaligned and isCovered and isCovered(i)) then
+                rec.s = "seed"                -- accounted for before (gap inside the known lines, or older entries)
+            else
+                rec.s = "pending"
+                table.insert(newLines, { i = i, stream = stream, anchor = anchor, pos = pos, id = id, rec = rec })
+            end
+            seg.lines[pos] = rec
+            Extend(seg, pos)
+            self:CountLine(rec, 1)
+            self:Touch(rec, stream)
+            table.insert(recorded, { stream = stream, anchor = anchor, pos = pos, rec = rec })
+        end
+    end
+    self:Prune(seg, now)
+    return newLines, recorded
+end
+
+-- Lines older than KEEP_SECONDS, and all but the newest KEEP_LINES, leave the mirror (their effect
+-- stays in the totals). Only the newest lines are ever needed to line up the visible log.
+local KEEP_LINES = 500
+function BankLog:Prune(seg, now)
+    if not seg.head then return end
+    local cutoff = now - KEEP_SECONDS
+    local lo = nil
+    for pos, rec in pairs(seg.lines) do
+        local old = (tonumber(rec.a) or 0) < cutoff and (tonumber(rec.t) or 0) < cutoff and pos < seg.head - 30
+        if old or pos <= seg.head - KEEP_LINES then
+            seg.lines[pos] = nil
+        elseif not lo or pos < lo then
+            lo = pos
+        end
+    end
+    seg.lo = lo or seg.head
+end
+
+-- After booking: lines that got no entry were accounted for otherwise; share everything recorded
+function BankLog:Share(recorded)
+    for _, r in ipairs(recorded) do
+        if r.rec.s == "pending" then r.rec.s = "acct" end
+        if VM.Comms and VM.Comms.BroadcastBankLine then
+            VM.Comms:BroadcastBankLine(r.stream, r.anchor, r.pos, r.rec)
+        end
+    end
+end
+
+-- Re-share the lines recorded after sinceTs (ledger sync with a peer that is behind)
+function BankLog:ShareSince(sinceTs)
+    local s = self:Store()
+    if not s or not (VM.Comms and VM.Comms.BroadcastBankLine) then return end
+    local minTs = tonumber(sinceTs) or 0
+    for stream, segs in pairs(s.streams) do
+        for anchor, seg in pairs(segs) do
+            for pos, rec in pairs(seg.lines) do
+                if (tonumber(rec.a) or 0) > minTs then
+                    VM.Comms:BroadcastBankLine(stream, anchor, pos, rec)
+                end
+            end
+        end
+    end
+end
+
+function BankLog:GetMaxAt()
+    local s = self:Store()
+    return s and s.maxAt or 0
+end
+
+-- A line shared by another client
+function BankLog:ReceiveLine(stream, anchor, pos, t, state, x, a, k)
+    local s = self:Store()
+    if not s or not stream or not anchor or not pos or not k or k == "" then return end
+    if not (stream == "M" or stream == "ADD" or stream:match("^T%d+$")) then return end
+    -- A numbering already merged into another one: its lines go to their place there
+    local origAnchor = anchor
+    anchor, pos = self:ResolveAnchor(stream, anchor, pos)
+    local mapped = (anchor ~= origAnchor)
+    local segs = self:Segments(stream)
+    local seg = segs[anchor]
+    if not seg then
+        seg = { lines = {} }
+        segs[anchor] = seg
+    end
+    local rec = seg.lines[pos]
+    if rec then
+        if rec.k ~= k then
+            VM:LogDebug(string.format("BankLog: conflicting line %s/%s/%d ignored", stream, anchor, pos))
+            return
+        end
+        if x and x ~= "" and x ~= rec.x then
+            if rec.x then
+                -- Two entries for one line: the id that sorts first stays (the winning numbering's,
+                -- whatever order the lines arrived in), the other is hidden
+                self:KeepFirstBooking(rec, x)
+            elseif mapped then
+                -- The merged-into numbering accounted for the line without an entry: this copy is hidden
+                self:MarkLineDuplicate(x, nil)
+            else
+                rec.x, rec.s = x, state
+            end
+        end
+        if (tonumber(a) or 0) > (tonumber(rec.a) or 0) then rec.a = a end
+    else
+        rec = { k = k, t = tonumber(t) or 0, s = state, x = (x and x ~= "") and x or nil, a = tonumber(a) or 0 }
+        seg.lines[pos] = rec
+        Extend(seg, pos)
+        if stream ~= "ADD" then self:CountLine(rec, 1) end
+    end
+    self:Touch(rec, stream)
+    if stream ~= "ADD" then self:Reconcile(stream) end
+end
+
+-- Offset d (segment L position p = segment W position p + d) at which two numberings of the same
+-- log agree on at least MIN_SEGMENT_OVERLAP shared lines without any contradiction. Only a single
+-- best offset counts: lines that fit several offsets (repeats of identical lines) are not enough
+-- yet, the merge waits for lines that pin the offset down.
+function BankLog:AlignSegments(W, L, now)
+    if not (W.head and L.head) then return nil end
+    local need = math.min(MIN_SEGMENT_OVERLAP, CountRecs(W), CountRecs(L))
+    if need <= 0 then return nil end
+    -- Two numberings of one log meet at their newest lines: only those are compared
+    local WINDOW = 300
+    local wLo, lLo = math.max(W.lo, W.head - WINDOW), math.max(L.lo, L.head - WINDOW)
+    local bestD, bestOv, tied = nil, 0, false
+    for d = wLo - L.head, W.head - lLo do
+        local ov, ok = 0, true
+        for p, rec in pairs(L.lines) do
+            local w = (p >= lLo) and W.lines[p + d] or nil
+            if w then
+                if w.k ~= rec.k or not TimesMatch(w.t, rec.t, now) then
+                    ok = false
+                    break
+                end
+                ov = ov + 1
+            end
+        end
+        if ok and ov >= need then
+            if ov > bestOv then
+                bestD, bestOv, tied = d, ov, false
+            elseif ov == bestOv then
+                tied = true
+            end
+        end
+    end
+    if tied then return nil end
+    return bestD
+end
+
+-- Where a merged numbering's lines now live: anchor -> { to = anchor, d = offset }
+function BankLog:ResolveAnchor(stream, anchor, pos)
+    local s = self:Store()
+    local map = s.anchorMap and s.anchorMap[stream]
+    local guard = 0
+    while map and map[anchor] and guard < 10 do
+        pos = pos + map[anchor].d
+        anchor = map[anchor].to
+        guard = guard + 1
+    end
+    return anchor, pos
+end
+
+-- The same line known under two numberings: the smaller anchor's booking stands, the other's entry
+-- is hidden (on every client, since every client decides the same way)
+function BankLog:MarkLineDuplicate(id, keepId)
+    local s = self:Store()
+    if not s or not id then return end
+    s.lineDups[id] = keepId or true
+    local tx = VM.db.ledger[id]
+    if tx and not tx.lineDup then
+        tx.deleted = true
+        tx.dupOf = keepId or id
+        tx.lineDup = true
+        if VM.UI and VM.UI.RefreshAll then VM.UI:RefreshAll() end
+    end
+end
+
+-- rec already has entry rec.x; another entry x claims the same line. The id that sorts first stays
+-- (the smallest anchor's, the winning numbering), so every client keeps the same one.
+function BankLog:KeepFirstBooking(rec, x)
+    if not rec.x or not x or rec.x == x then return end
+    local keep, drop = rec.x, x
+    if x < rec.x then keep, drop = x, rec.x end
+    rec.x = keep
+    self:MarkLineDuplicate(drop, keep)
+    -- An entry hidden earlier as a copy of the one now dropped is not un-hidden: both copies of one
+    -- line were never both meant to count
+end
+
+-- Re-apply a line duplicate's hiding after its entry was replaced by a sync update
+function BankLog:ApplyLineDup(tx)
+    local s = self:Store()
+    local keep = s and tx and s.lineDups[tx.id]
+    if keep then
+        tx.deleted = true
+        tx.dupOf = (keep ~= true) and keep or tx.id
+        tx.lineDup = true
+    end
+end
+
+function BankLog:Reconcile(stream)
+    local segs = self:Segments(stream)
+    local anchors = {}
+    for a in pairs(segs) do anchors[#anchors + 1] = a end
+    if #anchors < 2 then return end
+    table.sort(anchors)
+    local now = ServerNow()
+    for i = 1, #anchors do
+        local wa = anchors[i]
+        local W = segs[wa]
+        if W then
+            for j = i + 1, #anchors do
+                local la = anchors[j]
+                local L = segs[la]
+                if L then
+                    local d = self:AlignSegments(W, L, now)
+                    if d then
+                        for p, rec in pairs(L.lines) do
+                            local q = p + d
+                            local w = W.lines[q]
+                            if w then
+                                self:CountLine(rec, -1)
+                                if rec.x and w.x then
+                                    if rec.x ~= w.x then self:KeepFirstBooking(w, rec.x) end
+                                elseif rec.x then
+                                    self:MarkLineDuplicate(rec.x, nil)
+                                end
+                            else
+                                W.lines[q] = rec
+                                Extend(W, q)
+                            end
+                        end
+                        segs[la] = nil
+                        local s = self:Store()
+                        s.anchorMap = s.anchorMap or {}
+                        s.anchorMap[stream] = s.anchorMap[stream] or {}
+                        s.anchorMap[stream][la] = { to = wa, d = d }
+                        VM:LogDebug(string.format("BankLog: %s numbering %s merged into %s (offset %d)", stream, la, wa, d))
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- The bank's contents per item key (all tabs), from the last vault scan
+local function InventoryCounts()
+    local inv = VM.db and VM.db.inventory
+    if not inv or not inv.tabs then return nil end
+    local counts = {}
+    for _, tab in pairs(inv.tabs) do
+        for key, it in pairs(tab.items or {}) do
+            if type(it) == "table" then
+                local id = tonumber(it.itemID) or 0
+                local k = (id > 0) and tostring(id) or ("n:" .. tostring(it.name or key):lower())
+                counts[k] = (counts[k] or 0) + (tonumber(it.count) or 0)
+            end
+        end
+    end
+    return counts
+end
+
+-- Change in the bank's item contents since the last scan that the logs have not explained yet
+-- (nil when the vault was not scanned again since, then repeats are settled conservatively)
+function BankLog:ItemResidual()
+    local s = self:Store()
+    local inv = VM.db and VM.db.inventory
+    if not s or not s.expectInv or not inv or (tonumber(inv.lastScan) or 0) <= (s.expectAt or 0) then return nil end
+    local counts = InventoryCounts()
+    if not counts then return nil end
+    local residual = {}
+    for k, v in pairs(counts) do residual[k] = v - (s.expectInv[k] or 0) end
+    for k, v in pairs(s.expectInv) do
+        if counts[k] == nil then residual[k] = -v end
+    end
+    return residual
+end
+
+-- After an item log scan: the expected contents follow the vault scan, or the new lines
+function BankLog:AfterItemScan(newMoves)
+    local s = self:Store()
+    if not s then return end
+    local inv = VM.db.inventory
+    local counts = InventoryCounts()
+    if counts and inv and (tonumber(inv.lastScan) or 0) > (s.expectAt or 0) then
+        s.expectInv, s.expectAt = counts, tonumber(inv.lastScan)
+    elseif s.expectInv then
+        for k, n in pairs(newMoves) do s.expectInv[k] = (s.expectInv[k] or 0) + n end
+    end
+end
+
+function BankLog:GoldResidual(currentGold)
+    local s = self:Store()
+    if not s or not s.expectGold or type(currentGold) ~= "number" or currentGold < 0 then return nil end
+    return { GOLD = currentGold - s.expectGold }
+end
+
+function BankLog:AfterGoldScan(currentGold)
+    local s = self:Store()
+    if s and type(currentGold) == "number" and currentGold >= 0 then s.expectGold = currentGold end
+end
+
+function BankLog:LineMovement(rec)
+    return Movement(rec and rec.k)
+end
+
+--------------------------------------------------------------------------------
+-- Bank check: the bank's contents against what the recorded log lines explain (plus entries added
+-- from this check and stock accepted as already in the bank). Silent while everything adds up.
+--------------------------------------------------------------------------------
+local function ItemDisplayName(key, fallback)
+    local id = tonumber(key)
+    if id and GetItemInfo then
+        local name = GetItemInfo(id)
+        if name then return name end
+    end
+    if fallback then return fallback end
+    if tostring(key):sub(1, 2) == "n:" then return tostring(key):sub(3) end
+    return "Item " .. tostring(key)
+end
+
+-- Returns nil when there is nothing to compare yet, else { stale = bool, rows = { { key, name, diff } },
+-- goldDiff } (diff > 0: the bank holds more than the Ledger explains)
+function BankLog:GetBankCheck()
+    local s = self:Store()
+    local inv = VM.db and VM.db.inventory
+    if not s or not inv or not inv.lastScan or inv.lastScan == 0 or not inv.tabs then return nil end
+    local anyLine = false
+    for stream in pairs(s.streams) do
+        if stream ~= "ADD" then anyLine = true break end
+    end
+    if not anyLine then return nil end
+
+    -- Lines recorded after the last look at the bank's contents are not reflected in them yet
+    if s.maxLineAt > (tonumber(inv.lastScan) or 0) + 120 then
+        return { stale = true, rows = {}, goldDiff = 0 }
+    end
+
+    local have, names = {}, {}
+    for _, tab in pairs(inv.tabs) do
+        for key, it in pairs(tab.items or {}) do
+            if type(it) == "table" then
+                local id = tonumber(it.itemID) or 0
+                local k = (id > 0) and tostring(id) or ("n:" .. tostring(it.name or key):lower())
+                have[k] = (have[k] or 0) + (tonumber(it.count) or 0)
+                names[k] = it.name
+            end
+        end
+    end
+
+    local expect = {}
+    for k, v in pairs(s.totals.items) do expect[k] = (expect[k] or 0) + v end
+    for k, v in pairs(s.baseline.items) do expect[k] = (expect[k] or 0) + v end
+    local expectGold = (s.totals.gold or 0) + (s.baseline.gold or 0)
+    for _, seg in pairs(s.streams.ADD or {}) do
+        for _, rec in pairs(seg.lines) do
+            local tx = rec.x and VM.db.ledger[rec.x]
+            if not (tx and tx.deleted) then
+                local item, n = Movement(rec.k)
+                if item == "GOLD" then
+                    expectGold = expectGold + n
+                elseif item then
+                    expect[item] = (expect[item] or 0) + n
+                end
+            end
+        end
+    end
+
+    local rows, seen = {}, {}
+    local function addRow(k)
+        if seen[k] then return end
+        seen[k] = true
+        local diff = (have[k] or 0) - (expect[k] or 0)
+        if diff ~= 0 then
+            table.insert(rows, { key = k, name = ItemDisplayName(k, names[k]), diff = diff })
+        end
+    end
+    for k in pairs(have) do addRow(k) end
+    for k in pairs(expect) do addRow(k) end
+    table.sort(rows, function(a, b) return tostring(a.name) < tostring(b.name) end)
+
+    local goldDiff = 0
+    if type(inv.gold) == "number" and inv.gold >= 0 then
+        goldDiff = inv.gold - expectGold
+    end
+    return { stale = false, rows = rows, goldDiff = goldDiff }
+end
+
+function BankLog:CountIssues()
+    local check = self:GetBankCheck()
+    if not check or check.stale then return 0 end
+    return #check.rows + ((check.goldDiff ~= 0) and 1 or 0)
+end
+
+-- Officer: book a transaction the log no longer shows. key = item key or "GOLD"; amount > 0 is a
+-- deposit, < 0 a withdrawal (items: count, gold: copper).
+function BankLog:AddMissing(key, amount, member)
+    local s = self:Store()
+    if not s or not VM:IsOfficer() then return nil end
+    amount = tonumber(amount) or 0
+    local who = VM:NormalizeName(member or "")
+    if amount == 0 or who == "" then return nil end
+    s.addSeq = (s.addSeq or 0) + 1
+    local anchor = VM:GetInstallId()
+    local pos = s.addSeq
+    local id = self:LineId(anchor, "ADD", pos)
+    local now = ServerNow()
+    local note = "Added from the bank check"
+    local tx
+    if key == "GOLD" then
+        if amount > 0 then
+            tx = VM:WithTxId(id, function() return VM.Ledger:RecordGoldDeposit(who, amount, "BANK_MONEY_LOG", who, who, now, note) end)
+        else
+            tx = VM:WithTxId(id, function() return VM.Ledger:RecordGoldWithdrawal(who, -amount, "BANK_MONEY_LOG", now, who, who, note) end)
+        end
+    else
+        local itemID = tonumber(key) or 0
+        local name, link = ItemDisplayName(key), nil
+        if itemID > 0 and GetItemInfo then
+            local n, l = GetItemInfo(itemID)
+            name, link = n or name, l
+        end
+        link = link or ("[" .. tostring(name) .. "]")
+        if amount > 0 then
+            tx = VM:WithTxId(id, function() return VM.Ledger:RecordDeposit(who, itemID, link, amount, "BANK_LOG", now, 1, false) end)
+        else
+            tx = {
+                id = id, type = "OUT", player = who, rawSender = who, attributedTo = who,
+                itemID = itemID, itemLink = link, itemName = name, count = -amount,
+                unitPriceAtTime = VM:GetEffectiveLivePrice(itemID, link, 0), chargedUnitPrice = 0,
+                priceMode = "DIRECT", timestamp = now, updatedAt = time(), officer = VM:GetPlayerName(),
+                source = "BANK_LOG", isFFA = false, tab = 1, isManual = false, deleted = false,
+            }
+            VM.db.ledger[id] = tx
+        end
+    end
+    if not tx then return nil end
+    tx.note = note
+    VM.Comms:BroadcastTransaction(tx)
+    local kind = (amount > 0) and "D" or "W"
+    local k = (key == "GOLD") and self:MoneyKey(kind, who, math.abs(amount))
+        or string.format("%s|%s|%s|%d", kind, who, key, math.abs(amount))
+    local rec = { k = k, t = now, s = "new", x = tx.id, a = now }
+    local segs = self:Segments("ADD")
+    segs[anchor] = segs[anchor] or { lines = {} }
+    segs[anchor].lines[pos] = rec
+    Extend(segs[anchor], pos)
+    self:Touch(rec, "ADD")
+    if VM.Comms.BroadcastBankLine then VM.Comms:BroadcastBankLine("ADD", anchor, pos, rec) end
+    if VM.UI then VM.UI:RefreshAll() end
+    return tx
+end
+
+-- Accept a difference as stock the bank had before tracking started (this client only)
+function BankLog:AcceptAsStock(key, amount)
+    local s = self:Store()
+    if not s then return end
+    amount = tonumber(amount) or 0
+    if key == "GOLD" then
+        s.baseline.gold = (s.baseline.gold or 0) + amount
+    else
+        s.baseline.items[key] = (s.baseline.items[key] or 0) + amount
+    end
+    if VM.UI then VM.UI:RefreshAll() end
+end
+
+--------------------------------------------------------------------------------
+-- Booking one new log line
+--------------------------------------------------------------------------------
+local function TimeFromAge(now, numTx, i, year, month, day, hour)
+    if year ~= nil or month ~= nil or day ~= nil or hour ~= nil then
+        local ageSec = (tonumber(year) or 0) * 31536000
+                     + (tonumber(month) or 0) * 2592000
+                     + (tonumber(day) or 0) * 86400
+                     + (tonumber(hour) or 0) * 3600
+        return now - ageSec
+    end
+    return now - ((numTx - i) * 1800)
+end
+
+-- Books an item deposit/withdrawal line under the line's id; returns the entry (nil when the
+-- withdrawal is already accounted for by an officer's request)
+local function BookItemLine(entry, id, isOfficer, officerItemPool)
+    if entry.isDeposit then
+        return VM:WithTxId(id, function()
+            return VM.Ledger:RecordDeposit(entry.normName, entry.itemID, entry.cleanLink, entry.count, "BANK_LOG", entry.computedTimestamp, entry.tab, entry.isFFA)
+        end)
+    end
+
+    local matchedReq = nil
+    if isOfficer and VM.Fulfillment and VM.Fulfillment.FindMatchingApprovedRequest then
+        matchedReq = VM.Fulfillment:FindMatchingApprovedRequest(entry.normName, entry.itemID, entry.itemName, entry.count, 0, true)
+    end
+
+    local ahPrice = VM:GetEffectiveLivePrice(entry.itemID, entry.cleanLink, 0)
+    local itemName = entry.itemName or entry.cleanLink:gsub("^%[", ""):gsub("%]$", "")
+
+    if matchedReq then
+        local effMode = matchedReq.priceMode or (entry.rule and entry.rule.mode) or "FREE"
+        local effPct = matchedReq.pricePercent or (entry.rule and entry.rule.percent) or 50
+        -- Locked price from approval (falls back to live price for old requests)
+        if tonumber(matchedReq.priceAtRequest) and tonumber(matchedReq.priceAtRequest) > 0 then
+            ahPrice = tonumber(matchedReq.priceAtRequest)
+        end
+        local totalCharged = (matchedReq.quotedTotalPrice ~= nil) and tonumber(matchedReq.quotedTotalPrice)
+            or VM:CalculateMemberTotalPrice(ahPrice, entry.count, { mode = effMode, percent = effPct })
+        if effMode == "FREE" then totalCharged = 0 end
+        local unitCharged = (entry.count > 0) and math.floor(totalCharged / entry.count) or totalCharged
+        local targetPlayer = VM:NormalizeName(matchedReq.requester)
+
+        local tx = {
+            id = id,
+            type = "OUT",
+            player = targetPlayer,
+            rawSender = entry.normName,
+            attributedTo = targetPlayer,
+            itemID = entry.itemID,
+            itemLink = entry.cleanLink,
+            itemName = itemName,
+            count = entry.count,
+            unitPriceAtTime = ahPrice,
+            chargedUnitPrice = unitCharged,
+            chargedTotalPrice = totalCharged,
+            priceMode = effMode,
+            pricePercent = effPct,
+            isFFA = (effMode == "FREE"),
+            tab = entry.tab,
+            timestamp = entry.computedTimestamp,
+            updatedAt = time(),
+            officer = VM:GetPlayerName(),
+            source = "REQUEST",
+            fulfillmentId = matchedReq.id,
+            recipient = targetPlayer,
+            isManual = false,
+            deleted = false
+        }
+        VM.db.ledger[tx.id] = tx
+        VM.Comms:BroadcastTransaction(tx)
+        VM.Fulfillment:CompleteRequest(matchedReq.id, {
+            skipLedger = true,
+            completedBy = entry.normName,
+            completedAt = entry.computedTimestamp,
+            method = "BANK"
+        })
+        return tx
+    elseif ConsumeAccountedOfficerItem(officerItemPool, entry.normName, entry.itemKey, entry.count) then
+        -- Already accounted for by an officer's PREPARED or FULFILLED request
+        return nil
+    end
+
+    local isFFA = entry.isFFA
+    local tx = {
+        id = id,
+        type = "OUT",
+        player = entry.normName,
+        rawSender = entry.normName,
+        attributedTo = entry.normName,
+        itemID = entry.itemID,
+        itemLink = entry.cleanLink,
+        itemName = itemName,
+        count = entry.count,
+        unitPriceAtTime = ahPrice,
+        chargedUnitPrice = 0,
+        -- Free-for-All: free withdrawal. Otherwise a direct withdrawal without an approved request,
+        -- booked at 100% AH value on the actor (zero GUILD subsidy) so withdraw + redeposit nets to 0g.
+        chargedTotalPrice = isFFA and 0 or nil,
+        priceMode = isFFA and "FREE" or "DIRECT",
+        timestamp = entry.computedTimestamp,
+        updatedAt = time(),
+        officer = VM:GetPlayerName(),
+        source = isFFA and "FFA_SCAN" or "BANK_LOG",
+        isFFA = isFFA and true or false,
+        tab = entry.tab,
+        isManual = false,
+        deleted = false
+    }
+    VM.db.ledger[tx.id] = tx
+    VM.Comms:BroadcastTransaction(tx)
+    return tx
+end
+
+local function NoteScanned()
+    local serverTime = ServerNow()
+    local pName = UnitName("player") or VM:GetPlayerName()
+    if VM.db.inventory then
+        if not VM.db.inventory.lastScan or VM.db.inventory.lastScan == 0 then
+            VM.db.inventory.lastScan = serverTime
+            VM.db.inventory.lastScanTime = serverTime
+            VM.db.inventory.lastScanBy = pName
+            VM.db.inventory.scannedBy = pName
+        end
+    end
+end
+
 function Scanner:ScanLogs()
     local numTabs = GB_API.GetNumTabs()
     local addedCount = 0
-    local bankLogEntries = {}
-    local minLogTs, maxLogTs = nil, nil
-    local now = (GetServerTime and GetServerTime()) or time()
+    local now = ServerNow()
     local isOfficer = VM:IsOfficer()
     local officerItemPool = BuildAccountedOfficerItemPool(now)
+    local snapshots = {}
+    local bookable = {}
+    local minLogTs, maxLogTs = nil, nil
 
     for tab = 1, numTabs do
         local numTx = GB_API.GetNumTransactions(tab)
         local rule = VM:GetTabRule(tab)
         local isFFA = (rule.mode == "FREE")
+        local snap = {}
 
-        -- Traverse oldest to newest so occurrence indices match chronological order
+        -- Oldest to newest, every line (moves included: the mirror needs the whole sequence)
         for i = numTx, 1, -1 do
             local txType, name, itemLink, count, tab1, tab2, year, month, day, hour = GB_API.GetTransaction(tab, i)
             if name and name:find("%[") and not (itemLink and itemLink:find("%[")) then
@@ -1219,36 +2044,23 @@ function Scanner:ScanLogs()
                 itemLink = temp
             end
             local typeStr = tostring(txType or ""):lower()
-            local isDeposit = (typeStr:find("deposit") or typeStr == "1")
-            local isRawWithdraw = (typeStr:find("withdraw") or typeStr == "2" or typeStr:find("take"))
+            local isDeposit = (typeStr:find("deposit") or typeStr == "1") and true or false
+            local isRawWithdraw = (typeStr:find("withdraw") or typeStr == "2" or typeStr:find("take")) and true or false
+            local cleanLink = itemLink or "[Unknown Item]"
+            local itemID = tonumber(cleanLink and cleanLink:match("item:(%d+)")) or 0
+            local extractedName = cleanLink:match("%[(.-)%]") or cleanLink:gsub("^%[", ""):gsub("%]$", "")
+            count = tonumber(count) or 1
+            local computedTimestamp = TimeFromAge(now, numTx, i, year, month, day, hour)
+            local kind = isDeposit and "D" or (isRawWithdraw and "W") or (typeStr:find("move") and "V") or "O"
+            local line = { k = BankLog:ItemKey(kind, name, itemID, extractedName, count), t = computedTimestamp }
 
             if isDeposit or isRawWithdraw then
-                local cleanLink = itemLink or "[Unknown Item]"
-                local itemID = tonumber(cleanLink and cleanLink:match("item:(%d+)")) or 0
-                local extractedName = cleanLink:match("%[(.-)%]") or cleanLink:gsub("^%[", ""):gsub("%]$", "")
                 local normName = VM:CanonicalActor(name)
-                count = tonumber(count) or 1
-
-                local hasTime = (year ~= nil or month ~= nil or day ~= nil or hour ~= nil)
-                local computedTimestamp
-                if hasTime then
-                    local ageSec = (tonumber(year) or 0) * 31536000
-                                 + (tonumber(month) or 0) * 2592000
-                                 + (tonumber(day) or 0) * 86400
-                                 + (tonumber(hour) or 0) * 3600
-                    computedTimestamp = now - ageSec
-                else
-                    computedTimestamp = now - ((numTx - i) * 1800)
-                end
-
                 if not minLogTs or computedTimestamp < minLogTs then minLogTs = computedTimestamp end
                 if not maxLogTs or computedTimestamp > maxLogTs then maxLogTs = computedTimestamp end
-
                 local txDir = isDeposit and "IN" or "OUT"
                 local itemKey = VM:NormalizeItemKey(itemID, cleanLink, extractedName)
-                local matchKey = string.format("ITEM:%s:%s:%s:%d", txDir, normName, itemKey, count)
-
-                table.insert(bankLogEntries, {
+                line.entry = {
                     tab = tab,
                     rule = rule,
                     txDir = txDir,
@@ -1260,154 +2072,54 @@ function Scanner:ScanLogs()
                     itemName = extractedName,
                     count = count,
                     computedTimestamp = computedTimestamp,
-                    matchKey = matchKey,
-                    seq = #bankLogEntries + 1,
+                    matchKey = string.format("ITEM:%s:%s:%s:%d", txDir, normName, itemKey, count),
+                    seq = #bookable + 1,
                     isFFA = isFFA
-                })
+                }
+                table.insert(bookable, line.entry)
             end
+            table.insert(snap, line)
         end
+        snapshots[tab] = snap
     end
 
-    -- Which visible log lines are already in the Ledger (see MarkCoveredLogLines)
+    -- Older Ledger entries per line: only consulted when a log matches nothing in the mirror yet
     local timedByKey, otherCountByKey = CollectLedgerCoverage(false, minLogTs, maxLogTs, now)
-    MarkCoveredLogLines(bankLogEntries, timedByKey, otherCountByKey, now)
+    MarkCoveredLogLines(bookable, timedByKey, otherCountByKey, now)
 
-    for _, entry in ipairs(bankLogEntries) do
-        if not entry.covered then
-            if entry.isDeposit then
-                local depTx = VM.Ledger:RecordDeposit(entry.normName, entry.itemID, entry.cleanLink, entry.count, "BANK_LOG", entry.computedTimestamp, entry.tab, entry.isFFA)
-                addedCount = addedCount + 1
+    -- What the bank's contents say changed since the last scan (settles runs of identical lines)
+    local residual = BankLog:ItemResidual()
+    local newMoves = {}
+    for tab = 1, numTabs do
+        local snap = snapshots[tab]
+        local stream = "T" .. tab
+        local newLines, recorded = BankLog:Ingest(stream, snap, now, function(i)
+            local e = snap[i].entry
+            return (e == nil) or e.covered
+        end, residual)
+        for _, nl in ipairs(newLines) do
+            local item, n = BankLog:LineMovement(nl.rec)
+            if item and n ~= 0 then newMoves[item] = (newMoves[item] or 0) + n end
+        end
+        for _, nl in ipairs(newLines) do
+            local entry = snap[nl.i].entry
+            if entry then
+                local tx = BookItemLine(entry, nl.id, isOfficer, officerItemPool)
+                if tx then
+                    nl.rec.x, nl.rec.s = tx.id, "new"
+                    addedCount = addedCount + 1
+                end
             else
-                local matchedReq = nil
-                if isOfficer and VM.Fulfillment and VM.Fulfillment.FindMatchingApprovedRequest then
-                    matchedReq = VM.Fulfillment:FindMatchingApprovedRequest(entry.normName, entry.itemID, entry.itemName, entry.count, 0, true)
-                end
-
-                local ahPrice = VM:GetEffectiveLivePrice(entry.itemID, entry.cleanLink, 0)
-                local itemName = entry.itemName or entry.cleanLink:gsub("^%[", ""):gsub("%]$", "")
-
-                if matchedReq then
-                    local effMode = matchedReq.priceMode or (entry.rule and entry.rule.mode) or "FREE"
-                    local effPct = matchedReq.pricePercent or (entry.rule and entry.rule.percent) or 50
-                    -- Locked price from approval (falls back to live price for old requests)
-                    if tonumber(matchedReq.priceAtRequest) and tonumber(matchedReq.priceAtRequest) > 0 then
-                        ahPrice = tonumber(matchedReq.priceAtRequest)
-                    end
-                    local totalCharged = (matchedReq.quotedTotalPrice ~= nil) and tonumber(matchedReq.quotedTotalPrice)
-                        or VM:CalculateMemberTotalPrice(ahPrice, entry.count, { mode = effMode, percent = effPct })
-                    if effMode == "FREE" then totalCharged = 0 end
-                    local unitCharged = (entry.count > 0) and math.floor(totalCharged / entry.count) or totalCharged
-                    local targetPlayer = VM:NormalizeName(matchedReq.requester)
-
-                    local tx = {
-                        id = string.format("OUT_REQ_%d_%d", time(), math.random(1000, 9999)),
-                        type = "OUT",
-                        player = targetPlayer,
-                        rawSender = entry.normName,
-                        attributedTo = targetPlayer,
-                        itemID = entry.itemID,
-                        itemLink = entry.cleanLink,
-                        itemName = itemName,
-                        count = entry.count,
-                        unitPriceAtTime = ahPrice,
-                        chargedUnitPrice = unitCharged,
-                        chargedTotalPrice = totalCharged,
-                        priceMode = effMode,
-                        pricePercent = effPct,
-                        isFFA = (effMode == "FREE"),
-                        tab = entry.tab,
-                        timestamp = entry.computedTimestamp,
-                        updatedAt = time(),
-                        officer = VM:GetPlayerName(),
-                        source = "REQUEST",
-                        fulfillmentId = matchedReq.id,
-                        recipient = targetPlayer,
-                        isManual = false,
-                        deleted = false
-                    }
-                    VM.db.ledger[tx.id] = tx
-                    VM.Comms:BroadcastTransaction(tx)
-                    VM.Fulfillment:CompleteRequest(matchedReq.id, {
-                        skipLedger = true,
-                        completedBy = entry.normName,
-                        completedAt = entry.computedTimestamp,
-                        method = "BANK"
-                    })
-                    addedCount = addedCount + 1
-                elseif ConsumeAccountedOfficerItem(officerItemPool, entry.normName, entry.itemKey, entry.count) then
-                    -- Already accounted for by an officer's PREPARED or FULFILLED request
-                elseif entry.isFFA then
-                    local tx = {
-                        id = VM:NewLogTxId("OUT_FFA"),
-                        type = "OUT",
-                        player = entry.normName,
-                        rawSender = entry.normName,
-                        attributedTo = entry.normName,
-                        itemID = entry.itemID,
-                        itemLink = entry.cleanLink,
-                        itemName = itemName,
-                        count = entry.count,
-                        unitPriceAtTime = ahPrice,
-                        chargedUnitPrice = 0,
-                        chargedTotalPrice = 0,
-                        priceMode = "FREE",
-                        timestamp = entry.computedTimestamp,
-                        updatedAt = time(),
-                        officer = VM:GetPlayerName(),
-                        source = "FFA_SCAN",
-                        isFFA = true,
-                        tab = entry.tab,
-                        isManual = false,
-                        deleted = false
-                    }
-                    VM.db.ledger[tx.id] = tx
-                    VM.Comms:BroadcastTransaction(tx)
-                    addedCount = addedCount + 1
-                else
-                    -- Direct withdrawal from non-FFA tab without an approved request:
-                    -- booked at 100% AH value on actor (zero GUILD subsidy) so withdraw + redeposit nets to 0g.
-                    local tx = {
-                        id = VM:NewLogTxId("OUT_DIR"),
-                        type = "OUT",
-                        player = entry.normName,
-                        rawSender = entry.normName,
-                        attributedTo = entry.normName,
-                        itemID = entry.itemID,
-                        itemLink = entry.cleanLink,
-                        itemName = itemName,
-                        count = entry.count,
-                        unitPriceAtTime = ahPrice,
-                        chargedUnitPrice = 0,
-                        chargedTotalPrice = nil,
-                        priceMode = "DIRECT",
-                        timestamp = entry.computedTimestamp,
-                        updatedAt = time(),
-                        officer = VM:GetPlayerName(),
-                        source = "BANK_LOG",
-                        isFFA = false,
-                        tab = entry.tab,
-                        isManual = false,
-                        deleted = false
-                    }
-                    VM.db.ledger[tx.id] = tx
-                    VM.Comms:BroadcastTransaction(tx)
-                    addedCount = addedCount + 1
-                end
+                nl.rec.s = "ign"
             end
         end
+        BankLog:Share(recorded)
+        BankLog:Reconcile(stream)
     end
+    BankLog:AfterItemScan(newMoves)
 
     if addedCount > 0 then
-        local serverTime = (GetServerTime and GetServerTime()) or time()
-        local pName = UnitName("player") or VM:GetPlayerName()
-        if VM.db.inventory then
-            if not VM.db.inventory.lastScan or VM.db.inventory.lastScan == 0 then
-                VM.db.inventory.lastScan = serverTime
-                VM.db.inventory.lastScanTime = serverTime
-                VM.db.inventory.lastScanBy = pName
-                VM.db.inventory.scannedBy = pName
-            end
-        end
+        NoteScanned()
         if VM.UI then VM.UI:RefreshAll() end
     end
     return addedCount
@@ -1420,155 +2132,145 @@ function Scanner:ScanMoneyLogs()
 
     local numMoneyTx = GB_API.GetNumMoneyTransactions()
     local addedCount = 0
-    local moneyLogEntries = {}
+    local snap, bookable = {}, {}
     local minLogTs, maxLogTs = nil, nil
-    local now = (GetServerTime and GetServerTime()) or time()
+    local now = ServerNow()
     local isOfficer = VM:IsOfficer()
     local officerGoldPool = BuildAccountedOfficerGoldPool(now)
 
     for i = numMoneyTx, 1, -1 do
         local txType, name, amount, year, month, day, hour = GB_API.GetMoneyTransaction(i)
         local typeStr = tostring(txType or ""):lower()
+        local copper = tonumber(amount) or 0
+        local computedTimestamp = TimeFromAge(now, numMoneyTx, i, year, month, day, hour)
+        local normName = (name and name ~= "") and VM:CanonicalActor(name) or "UNATTRIBUTED"
+        local isTabBuy = (typeStr:find("buytab") ~= nil) or (typeStr:find("fortab") ~= nil)
+        local isRepair = typeStr:find("repair") ~= nil
+        local isDeposit = (not isTabBuy and not isRepair) and (typeStr:find("deposit") or typeStr == "1") and true or false
+        local isWithdraw = (not isTabBuy and not isRepair) and (typeStr:find("withdraw") or typeStr == "2") and true or false
+        local kind = (isTabBuy and "B") or (isRepair and "R") or (isDeposit and "D") or (isWithdraw and "W") or "O"
+        local line = { k = BankLog:MoneyKey(kind, name, copper), t = computedTimestamp }
 
-        -- Filter out guild repairs; capture Guild Bank Tab purchases automatically under GUILD (Tabs)
-        if not typeStr:find("repair") then
-            local copper = tonumber(amount) or 0
-            if copper > 0 then
-                local normName = (name and name ~= "") and VM:CanonicalActor(name) or "UNATTRIBUTED"
-                local hasTime = (year ~= nil or month ~= nil or day ~= nil or hour ~= nil)
-                local computedTimestamp
-                if hasTime then
-                    local ageSec = (tonumber(year) or 0) * 31536000
-                                 + (tonumber(month) or 0) * 2592000
-                                 + (tonumber(day) or 0) * 86400
-                                 + (tonumber(hour) or 0) * 3600
-                    computedTimestamp = now - ageSec
-                else
-                    computedTimestamp = now - ((numMoneyTx - i) * 1800)
-                end
-
-                local isTabBuy = (typeStr:find("buytab") ~= nil) or (typeStr:find("fortab") ~= nil)
-                if isTabBuy then
-                    if VM.Ledger and VM.Ledger.RecordTabPurchase then
-                        local prevCount = 0
-                        for _ in pairs(VM.db.ledger or {}) do prevCount = prevCount + 1 end
-                        VM.Ledger:RecordTabPurchase(copper, normName, computedTimestamp)
-                        local afterCount = 0
-                        for _ in pairs(VM.db.ledger or {}) do afterCount = afterCount + 1 end
-                        if afterCount > prevCount then
-                            addedCount = addedCount + 1
-                        end
-                    end
-                else
-                    local isDeposit = (typeStr:find("deposit") or typeStr == "1")
-                    local isWithdraw = (typeStr:find("withdraw") or typeStr == "2")
-
-                    if isDeposit or isWithdraw then
-                        local txDir = isDeposit and "IN" or "OUT"
-                        if not minLogTs or computedTimestamp < minLogTs then minLogTs = computedTimestamp end
-                        if not maxLogTs or computedTimestamp > maxLogTs then maxLogTs = computedTimestamp end
-
-                        local matchKey = string.format("GOLD:%s:%s:%d", txDir, normName, copper)
-
-                        table.insert(moneyLogEntries, {
-                            index = i,
-                            txDir = txDir,
-                            isDeposit = isDeposit,
-                            isWithdraw = isWithdraw,
-                            normName = normName,
-                            copper = copper,
-                            computedTimestamp = computedTimestamp,
-                            matchKey = matchKey,
-                            seq = #moneyLogEntries + 1
-                        })
-                    end
-                end
+        if copper > 0 and (isDeposit or isWithdraw or isTabBuy) then
+            local txDir = (isDeposit and "IN") or "OUT"
+            line.entry = {
+                index = i,
+                txDir = txDir,
+                isDeposit = isDeposit,
+                isWithdraw = isWithdraw,
+                isTabBuy = isTabBuy,
+                normName = normName,
+                copper = copper,
+                computedTimestamp = computedTimestamp,
+                matchKey = string.format("GOLD:%s:%s:%d", txDir, normName, copper),
+                seq = #bookable + 1
+            }
+            if not isTabBuy then
+                if not minLogTs or computedTimestamp < minLogTs then minLogTs = computedTimestamp end
+                if not maxLogTs or computedTimestamp > maxLogTs then maxLogTs = computedTimestamp end
+                table.insert(bookable, line.entry)
             end
         end
+        table.insert(snap, line)
     end
 
-    -- Which visible log lines are already in the Ledger (see MarkCoveredLogLines)
     local timedByKey, otherCountByKey = CollectLedgerCoverage(true, minLogTs, maxLogTs, now)
-    MarkCoveredLogLines(moneyLogEntries, timedByKey, otherCountByKey, now)
+    MarkCoveredLogLines(bookable, timedByKey, otherCountByKey, now)
 
-    for _, entry in ipairs(moneyLogEntries) do
-        if not entry.covered then
-            if entry.isDeposit then
-                -- Member CoD/Trade payments were already credited to the member at delivery.
-                -- The officer's later deposit of that gold is a TRANSFER (not a personal donation).
-                local held = (VM.Ledger and VM.Ledger.GetHeldCash) and VM.Ledger:GetHeldCash(entry.normName) or 0
-                local transferPart = math.min(held, entry.copper)
-                local tx
-                if transferPart > 0 and VM.Ledger.RecordTransferDeposit then
-                    tx = VM.Ledger:RecordTransferDeposit(entry.normName, entry.copper, transferPart, entry.computedTimestamp)
-                    if IsSameActor(entry.normName, VM:GetPlayerName()) then
-                        VM:Print(string.format("Deposit of %s booked as transfer of collected member payments (%s)%s.",
-                            VM:FormatMoney(entry.copper), VM:FormatMoney(transferPart),
-                            (entry.copper > transferPart) and (", remainder " .. VM:FormatMoney(entry.copper - transferPart) .. " as your donation") or ""))
-                    end
-                else
-                    tx = VM.Ledger:RecordGoldDeposit(entry.normName, entry.copper, "BANK_MONEY_LOG", entry.normName, entry.normName, entry.computedTimestamp)
+    local currentGold = GetGuildBankMoney and GetGuildBankMoney()
+    local newLines, recorded = BankLog:Ingest("M", snap, now, function(i)
+        local e = snap[i].entry
+        if not e then return true end
+        if e.isTabBuy then return false end   -- tab purchases are deduplicated by RecordTabPurchase
+        return e.covered
+    end, BankLog:GoldResidual(currentGold))
+    BankLog:AfterGoldScan(currentGold)
+
+    for _, nl in ipairs(newLines) do
+        local entry = snap[nl.i].entry
+        local tx = nil
+        if not entry then
+            nl.rec.s = "ign"
+        elseif entry.isTabBuy then
+            if VM.Ledger and VM.Ledger.RecordTabPurchase then
+                tx = VM:WithTxId(nl.id, function()
+                    return VM.Ledger:RecordTabPurchase(entry.copper, entry.normName, entry.computedTimestamp)
+                end)
+            end
+        elseif entry.isDeposit then
+            -- Member CoD/Trade payments were already credited to the member at delivery.
+            -- The officer's later deposit of that gold is a TRANSFER (not a personal donation).
+            local held = (VM.Ledger and VM.Ledger.GetHeldCash) and VM.Ledger:GetHeldCash(entry.normName) or 0
+            local transferPart = math.min(held, entry.copper)
+            if transferPart > 0 and VM.Ledger.RecordTransferDeposit then
+                tx = VM:WithTxId(nl.id, function()
+                    return VM.Ledger:RecordTransferDeposit(entry.normName, entry.copper, transferPart, entry.computedTimestamp)
+                end)
+                if IsSameActor(entry.normName, VM:GetPlayerName()) then
+                    VM:Print(string.format("Deposit of %s booked as transfer of collected member payments (%s)%s.",
+                        VM:FormatMoney(entry.copper), VM:FormatMoney(transferPart),
+                        (entry.copper > transferPart) and (", remainder " .. VM:FormatMoney(entry.copper - transferPart) .. " as your donation") or ""))
                 end
+            else
+                tx = VM:WithTxId(nl.id, function()
+                    return VM.Ledger:RecordGoldDeposit(entry.normName, entry.copper, "BANK_MONEY_LOG", entry.normName, entry.normName, entry.computedTimestamp)
+                end)
+            end
+            if tx then
+                tx.isFFA = false
+                tx.timestamp = entry.computedTimestamp
+            end
+            if transferPart <= 0 and IsSameActor(entry.normName, VM:GetPlayerName()) and isOfficer then
+                VM:Print(string.format("Gold deposit of %s recorded. Use 'Reassign' in the Ledger if this was paid by another member.",
+                    VM:FormatMoney(entry.copper)))
+            end
+        else
+            local matchedGoldReq = nil
+            if isOfficer and VM.Fulfillment and VM.Fulfillment.FindMatchingApprovedRequest then
+                matchedGoldReq = VM.Fulfillment:FindMatchingApprovedRequest(entry.normName, nil, nil, nil, entry.copper)
+            end
+            if matchedGoldReq then
+                tx = VM:WithTxId(nl.id, function()
+                    if matchedGoldReq.priceMode == "NEED_PAYOUT" then
+                        -- Guild Needs payout: charged to the member who was paid (not a guild expense)
+                        return VM.Ledger:RecordNeedPayout(matchedGoldReq, entry.normName, entry.computedTimestamp)
+                    end
+                    return VM.Ledger:RecordGoldWithdrawal("GUILD", entry.copper, "GOLD_REQUEST", entry.computedTimestamp, entry.normName, "GUILD", matchedGoldReq.reason, matchedGoldReq.guildCategory or "RAID")
+                end)
+                if tx then
+                    tx.isFFA = false
+                    tx.timestamp = entry.computedTimestamp
+                    tx.fulfillmentId = matchedGoldReq.id
+                end
+                VM.Fulfillment:CompleteRequest(matchedGoldReq.id, {
+                    skipLedger = true,
+                    completedBy = entry.normName,
+                    completedAt = entry.computedTimestamp,
+                    method = "BANK"
+                })
+            elseif ConsumeAccountedOfficerGold(officerGoldPool, entry.normName, entry.copper) then
+                -- Already accounted for by an officer's PREPARED or FULFILLED gold request
+            else
+                tx = VM:WithTxId(nl.id, function()
+                    return VM.Ledger:RecordGoldWithdrawal(entry.normName, entry.copper, "BANK_MONEY_LOG", entry.computedTimestamp, entry.normName, entry.normName)
+                end)
                 if tx then
                     tx.isFFA = false
                     tx.timestamp = entry.computedTimestamp
                 end
-
-                if transferPart <= 0 and IsSameActor(entry.normName, VM:GetPlayerName()) and isOfficer then
-                    VM:Print(string.format("Gold deposit of %s recorded. Use 'Reassign' in the Ledger if this was paid by another member.",
-                        VM:FormatMoney(entry.copper)))
-                end
-                addedCount = addedCount + 1
-            else
-                local matchedGoldReq = nil
-                if isOfficer and VM.Fulfillment and VM.Fulfillment.FindMatchingApprovedRequest then
-                    matchedGoldReq = VM.Fulfillment:FindMatchingApprovedRequest(entry.normName, nil, nil, nil, entry.copper)
-                end
-
-                if matchedGoldReq then
-                    local tx
-                    if matchedGoldReq.priceMode == "NEED_PAYOUT" then
-                        -- Guild Needs payout: charged to the member who was paid (not a guild expense)
-                        tx = VM.Ledger:RecordNeedPayout(matchedGoldReq, entry.normName, entry.computedTimestamp)
-                    else
-                        tx = VM.Ledger:RecordGoldWithdrawal("GUILD", entry.copper, "GOLD_REQUEST", entry.computedTimestamp, entry.normName, "GUILD", matchedGoldReq.reason, matchedGoldReq.guildCategory or "RAID")
-                    end
-                    if tx then
-                        tx.isFFA = false
-                        tx.timestamp = entry.computedTimestamp
-                        tx.fulfillmentId = matchedGoldReq.id
-                    end
-                    VM.Fulfillment:CompleteRequest(matchedGoldReq.id, {
-                        skipLedger = true,
-                        completedBy = entry.normName,
-                        completedAt = entry.computedTimestamp,
-                        method = "BANK"
-                    })
-                    addedCount = addedCount + 1
-                elseif ConsumeAccountedOfficerGold(officerGoldPool, entry.normName, entry.copper) then
-                    -- Already accounted for by an officer's PREPARED or FULFILLED gold request
-                else
-                    local tx = VM.Ledger:RecordGoldWithdrawal(entry.normName, entry.copper, "BANK_MONEY_LOG", entry.computedTimestamp, entry.normName, entry.normName)
-                    if tx then
-                        tx.isFFA = false
-                        tx.timestamp = entry.computedTimestamp
-                    end
-                    addedCount = addedCount + 1
-                end
             end
         end
+        if tx then
+            nl.rec.x, nl.rec.s = tx.id, "new"
+            addedCount = addedCount + 1
+        end
     end
+    BankLog:Share(recorded)
+    BankLog:Reconcile("M")
 
-    if addedCount > 0 then
-        local serverTime = (GetServerTime and GetServerTime()) or time()
-        local pName = UnitName("player") or VM:GetPlayerName()
+    if addedCount > 0 or #recorded > 0 then
+        NoteScanned()
         if VM.db.inventory then
-            if not VM.db.inventory.lastScan or VM.db.inventory.lastScan == 0 then
-                VM.db.inventory.lastScan = serverTime
-                VM.db.inventory.lastScanTime = serverTime
-                VM.db.inventory.lastScanBy = pName
-                VM.db.inventory.scannedBy = pName
-            end
             local m = GetGuildBankMoney and GetGuildBankMoney()
             if type(m) == "number" and m >= 0 then
                 local changed = (VM.db.inventory.gold ~= m)

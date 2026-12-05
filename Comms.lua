@@ -274,7 +274,7 @@ function Comms:SendVersion()
         VM.VERSION, VM.db.dbEpoch or 1, EscapeStr(VM:GetAddonVersion()), EscapeStr(VM.BUILD and (VM.BUILD:match("^(%S+)") or "") or ""),
         math.floor((VM.db.inventory and VM.db.inventory.lastScan) or 0),
         math.floor(self:GetMaxTimestamp(VM.db.requests, "updatedAt") or 0),
-        math.floor(self:GetMaxTimestamp(VM.db.ledger, "updatedAt") or 0)))
+        math.floor(self:GetLedgerSyncTs() or 0)))
 end
 
 function Comms:GetSyncButtonStatus()
@@ -475,7 +475,7 @@ function Comms:SendHello()
     local reqTs = self:GetMaxTimestamp(VM.db.requests, "updatedAt")
     local mainTs = self:GetMaxTimestamp(VM.db.mains, "updatedAt")
     local ruleTs = self:GetRulesMaxTimestamp(VM.db.tabRules)
-    local txTs = self:GetMaxTimestamp(VM.db.ledger, "updatedAt")
+    local txTs = self:GetLedgerSyncTs()
     local addonVer = VM:GetAddonVersion()
     local build = VM.BUILD and (VM.BUILD:match("^(%S+)") or "") or ""
     local needTs = (VM.Needs and VM.Needs.GetMaxTimestamp) and VM.Needs.GetMaxTimestamp() or 0
@@ -553,7 +553,7 @@ local function ExecutePendingHelloSync()
         end
     end
 
-    local myTxTs = Comms:GetMaxTimestamp(VM.db.ledger, "updatedAt")
+    local myTxTs = Comms:GetLedgerSyncTs()
     if myTxTs > req.txTs then
         local peerCovered = (recentPeerBroadcasts.txTs >= myTxTs) and ((nowGT - recentPeerBroadcasts.txAt) < SUPPRESS_WINDOW)
         if not peerCovered then
@@ -789,7 +789,7 @@ function Comms:OnMessageReceived(msg, sender)
         local myReqTs = self:GetMaxTimestamp(VM.db.requests, "updatedAt")
         local myMainTs = self:GetMaxTimestamp(VM.db.mains, "updatedAt")
         local myRuleTs = self:GetRulesMaxTimestamp(VM.db.tabRules)
-        local myTxTs = self:GetMaxTimestamp(VM.db.ledger, "updatedAt")
+        local myTxTs = self:GetLedgerSyncTs()
 
         local iHaveNewer =
             (myInvTs > peerInvTs)
@@ -1266,6 +1266,18 @@ function Comms:OnMessageReceived(msg, sender)
             ScheduleUIRefresh()
         end
 
+    elseif cmd == "BLOG" then
+        -- A line of another client's bank log mirror (BLOG|stream|anchor|pos|time|state|entry|recorded|key)
+        if not VM.BankLog then return end
+        local recAt = tonumber(parts[8]) or 0
+        if recAt >= recentPeerBroadcasts.txTs then
+            recentPeerBroadcasts.txTs = recAt
+            recentPeerBroadcasts.txAt = nowGT
+        end
+        VM.BankLog:ReceiveLine(UnescapeStr(parts[2] or ""), UnescapeStr(parts[3] or ""), tonumber(parts[4]),
+            tonumber(parts[5]) or 0, UnescapeStr(parts[6] or ""), UnescapeStr(parts[7] or ""), recAt, UnescapeStr(parts[9] or ""))
+        MarkDataReceived()
+
     elseif cmd == "TX" then
         local isNewFormat = (#parts >= 15)
         local rawType = UnescapeStr(parts[3])
@@ -1408,6 +1420,9 @@ function Comms:OnMessageReceived(msg, sender)
         -- 20x Silk Cloth withdrawals), stamped within an hour for log imports (VM:LogCopyTolerance),
         -- and each existing entry absorbs at most one copy per client (closest in time wins).
         -- Tombstones are valid matches too: a peer's re-import of a deleted line maps onto it.
+        -- Entries of bank log lines (VM:IsLineTxId) have the same id on every client: two different
+        -- line ids are two different lines and are never merged with each other.
+        local incomingIsLine = VM:IsLineTxId(txId)
         if not existing and not PROTECTED_TX_SOURCES[source or ""] then
             local txKey = VM:GetTxMatchKey(tx)
             local txScanner = VM:TxScannerKey(tx)
@@ -1415,6 +1430,7 @@ function Comms:OnMessageReceived(msg, sender)
             local best, bestGap = nil, nil
             for _, exTx in pairs(VM.db.ledger) do
                 if not exTx.dupOf and not PROTECTED_TX_SOURCES[exTx.source or ""]
+                    and not (incomingIsLine and VM:IsLineTxId(exTx.id))
                     and VM:NormalizeAction(exTx.type) == txAction
                     and not VM:AbsorbedFrom(exTx.absorbed, tx)
                     and not VM:SameScanner(exTx, tx)
@@ -1467,6 +1483,8 @@ function Comms:OnMessageReceived(msg, sender)
             -- Local bookkeeping of merged copies survives the update
             if existing and existing.absorbed then tx.absorbed = existing.absorbed end
             VM.db.ledger[tx.id] = tx
+            -- A copy of a bank log line known under two numberings stays hidden (BankLog:Reconcile)
+            if VM.BankLog and VM.BankLog.ApplyLineDup then VM.BankLog:ApplyLineDup(tx) end
             if VM.Ledger and VM.Ledger.InvalidateRequestIndex then VM.Ledger:InvalidateRequestIndex() end
             MarkDataReceived()
             ScheduleUIRefresh()
@@ -1772,4 +1790,21 @@ function Comms:BroadcastLedgerSync(sinceTs)
             end
         end
     end
+    -- The bank log mirror travels with the Ledger: peers line their scans up against it
+    if VM.BankLog and VM.BankLog.ShareSince then VM.BankLog:ShareSince(minTs) end
+end
+
+-- Newest change of the Ledger or the bank log mirror (HELLO / VER and the catch-up comparison)
+function Comms:GetLedgerSyncTs()
+    local ts = self:GetMaxTimestamp(VM.db and VM.db.ledger, "updatedAt") or 0
+    local mirrorTs = (VM.BankLog and VM.BankLog.GetMaxAt) and VM.BankLog:GetMaxAt() or 0
+    return math.max(ts, mirrorTs)
+end
+
+-- One bank log line of the mirror (see BankLog in BankScanner.lua)
+function Comms:BroadcastBankLine(stream, anchor, pos, rec)
+    if not rec or not rec.k then return end
+    self:SendRaw(string.format("BLOG|%s|%s|%d|%d|%s|%s|%d|%s",
+        EscapeStr(stream), EscapeStr(anchor), tonumber(pos) or 0, math.floor(tonumber(rec.t) or 0),
+        EscapeStr(rec.s or ""), EscapeStr(rec.x or ""), math.floor(tonumber(rec.a) or 0), EscapeStr(rec.k)))
 end

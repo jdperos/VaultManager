@@ -1,0 +1,242 @@
+-- Bank log mirror: the visible log is lined up with the lines already recorded (by position, like a
+-- diff), so identical stacks are never confused; the same line gets the same entry on every client.
+local M = dofile((arg[0]:match("^(.*[/\\])") or "") .. "wowmock.lua")
+local function say(...) io.write(table.concat({...}, " "), "\n") end
+local function check(label, cond) say(cond and "  OK  " or "  FAIL", label) end
+local VM = M.load(arg[1], { "Core.lua", "BankScanner.lua", "Comms.lua", "Ledger.lua", "Fulfillment.lua", "Delivery.lua", "Ranking.lua", "Minimap.lua", "UI.lua" })
+M.fire("ADDON_LOADED", "VaultManager"); M.fire("PLAYER_LOGIN"); M.fire("PLAYER_ENTERING_WORLD", true, false); M.advance(6)
+VM:SetOfficerRank(2, true)
+VM.db.inventory.lastScan = 1
+local HOUR, DAY = 3600, 86400
+
+local SILK = "|cffffffff|Hitem:4306::::::::60:::::|h[Silk Cloth]|h|r"
+local BOLT = "|cffffffff|Hitem:4339::::::::60:::::|h[Bolt of Silk Cloth]|h|r"
+local WOOL = "|cffffffff|Hitem:2592::::::::60:::::|h[Wool Cloth]|h|r"
+local SHARD = "|cff1eff00|Hitem:10978::::::::60:::::|h[Small Glimmering Shard]|h|r"
+local ME = "Pruddlebuns Lomax"
+
+-- What the bank really holds, and a vault scan of it (as the scanner does before reading the logs)
+local trueInv, invScans = {}, 0
+local function put(kind, who, link, count)
+    table.insert(M.bank.log[1], 1, { type = kind, name = who, link = link, count = count, at = M.epoch })
+    local id = tonumber(link:match("item:(%d+)"))
+    trueInv[id] = (trueInv[id] or 0) + ((kind == "deposit") and count or -count)
+end
+local function vaultScan()
+    invScans = invScans + 1
+    local list = {}
+    for id, n in pairs(trueInv) do list[id] = { itemID = id, name = "Item " .. id, count = n } end
+    VM.db.inventory = { lastScan = M.epoch + invScans, gold = 0, tabs = { [1] = { items = list } } }
+end
+local function putGold(kind, who, amount) table.insert(M.bank.moneylog, 1, { type = kind, name = who, amount = amount, at = M.epoch }) end
+-- The game keeps only the newest lines
+local function cap(n) while #M.bank.log[1] > n do table.remove(M.bank.log[1]) end end
+local function scan() VM.BankScanner:ScanLogs(); VM.BankScanner:ScanMoneyLogs() end
+local function live(pred) local n = 0 for _, tx in pairs(VM.db.ledger) do if not tx.deleted and pred(tx) then n = n + 1 end end return n end
+local function items(id, typ) return live(function(tx) return tx.itemID == id and tx.type == typ end) end
+local function allLineIds() for _, tx in pairs(VM.db.ledger) do if tx.itemID == 4306 and not VM:IsLineTxId(tx.id) then return false end end return true end
+
+-- 1) Your Silk sequence: seven deposits over several scans, four withdrawals, the bolt
+local t0 = M.epoch
+put("deposit", ME, SILK, 20); scan()
+put("deposit", ME, SILK, 20); put("deposit", ME, SILK, 20); scan()
+put("deposit", ME, SILK, 20); put("deposit", ME, SILK, 20); scan()
+put("deposit", ME, WOOL, 20); put("deposit", ME, SILK, 20); put("deposit", ME, SILK, 20); scan()
+check("seven identical silk deposits recorded", items(4306, "IN") == 7)
+M.epoch = M.epoch + 600
+for i = 1, 4 do put("withdraw", ME, SILK, 20) end
+scan()
+put("deposit", ME, BOLT, 20); scan()
+check("four withdrawals and the bolt recorded", items(4306, "OUT") == 4 and items(4339, "IN") == 1)
+check("entries carry their line's id", allLineIds())
+for _, later in ipairs({ 30 * 60, 1 * HOUR + 59 * 60, 2 * HOUR + 1, DAY, 3 * DAY }) do
+    M.epoch = t0 + later
+    scan()
+end
+check("rescans minutes, hours and days later add nothing", items(4306, "IN") == 7 and items(4306, "OUT") == 4 and items(2592, "IN") == 1)
+
+-- 2) The same deposit again, identical to the newest line: one more, not zero
+M.epoch = M.epoch + 60
+put("deposit", ME, SILK, 20); scan()
+put("deposit", ME, SILK, 20); scan()
+check("identical deposits in a row each recorded", items(4306, "IN") == 9)
+
+-- 3) The log scrolls (25 lines) while more identical stacks arrive: soon the whole visible log is
+--    one repeating pattern, and only the bank's contents tell how many lines are new
+vaultScan(); scan()
+for i = 1, 30 do
+    put("deposit", ME, SHARD, 9)
+    put("withdraw", ME, SILK, 20)
+    cap(25)
+    if i % 3 == 0 then vaultScan(); scan() end
+end
+vaultScan(); scan()
+check("scrolling log: every one of 30 shard deposits recorded once", items(10978, "IN") == 30)
+check("scrolling log: every one of 30 identical silk withdrawals recorded once", items(4306, "OUT") == 34)
+
+-- 4) Gold: the same amount twice in a row
+putGold("deposit", ME, 100000); scan()
+putGold("deposit", ME, 100000); scan()
+check("two identical gold deposits recorded", live(function(tx) return tx.itemLink == "GOLD" and tx.type == "IN" end) == 2)
+
+-- 5) Hide an entry: it stays hidden and is not imported again; restore brings it back
+local someId
+for id, tx in pairs(VM.db.ledger) do if tx.itemID == 4339 then someId = id end end
+VM.Ledger:DeleteTransaction(someId)
+M.epoch = M.epoch + 60
+scan()
+check("hidden line not re-imported", items(4339, "IN") == 0)
+VM.Ledger:RestoreTransaction(someId)
+check("restored", items(4339, "IN") == 1)
+
+-- 6) A second client learns the mirror by sync, then scans the same log: nothing new
+-- Run fn and collect everything it sends, waiting until the throttled send queue is empty
+local function captureSent(fn)
+    M.sent = {}
+    fn()
+    local last, quiet = -1, 0
+    while quiet < 3 do
+        M.advance(15)
+        if #M.sent == last then quiet = quiet + 1 else quiet = 0 end
+        last = #M.sent
+    end
+    local out = M.sent
+    M.sent = {}
+    return out
+end
+local function replay(msgs, sender)
+    for _, m in ipairs(msgs) do M.fire("CHAT_MSG_ADDON", "VMGR_V1", m, "GUILD", sender) end
+end
+local function freshClient()
+    VM.db.ledger = {}; VM.db.txAliases = {}; VM.db.bankLog = nil
+end
+local snapshotCounts = { items(4306, "IN"), items(4306, "OUT"), items(10978, "IN") }
+local all = captureSent(function() VM.Comms:BroadcastLedgerSync(0) end)
+freshClient()
+replay(all, "Raidboss Lead")
+check("second client received everything", items(4306, "IN") == snapshotCounts[1] and items(4306, "OUT") == snapshotCounts[2])
+local before = 0 for _ in pairs(VM.db.ledger) do before = before + 1 end
+scan()
+local after = 0 for _ in pairs(VM.db.ledger) do after = after + 1 end
+check("second client's scan adds nothing", after == before and items(10978, "IN") == snapshotCounts[3])
+
+-- 7) Two clients start numbering the same log independently (both scan before any sync):
+--    once their lines meet, the copies under one numbering are hidden and the counts are right
+M.bank.log[1] = {}
+M.bank.moneylog = {}
+freshClient()
+for i = 1, 5 do put("deposit", ME, SILK, 20) end
+put("withdraw", "Raidboss Lead", WOOL, 20)
+for i = 1, 3 do put("deposit", ME, SHARD, 9) end
+local msgsA = captureSent(function() scan() end)
+local idsA = {} for id in pairs(VM.db.ledger) do idsA[id] = true end
+freshClient()
+local msgsB = captureSent(function() scan() end)
+check("client B booked its own copies", items(4306, "IN") == 5)
+replay(msgsA, "Raidboss Lead")
+check("after meeting: silk counted once", items(4306, "IN") == 5)
+check("after meeting: shards and wool counted once", items(10978, "IN") == 3 and items(2592, "OUT") == 1)
+local streams = 0 for _ in pairs(VM.db.bankLog.streams.T1) do streams = streams + 1 end
+check("one numbering left", streams == 1)
+-- The other side reaches the same result when B's lines reach A
+local liveB = {} for id, tx in pairs(VM.db.ledger) do if not tx.deleted then liveB[id] = true end end
+freshClient()
+replay(msgsA, "Raidboss Lead")
+replay(msgsB, "Kaiju Peer")
+local same = true
+for id, tx in pairs(VM.db.ledger) do if (not tx.deleted) ~= (liveB[id] == true) then same = false end end
+for id in pairs(liveB) do if not VM.db.ledger[id] or VM.db.ledger[id].deleted then same = false end end
+check("both clients keep the same entries", same and items(4306, "IN") == 5)
+-- Any arrival order gives the same result
+local function liveSet() local t = {} for id, tx in pairs(VM.db.ledger) do if not tx.deleted then t[id] = true end end return t end
+local function sameSet(a, b) for k in pairs(a) do if not b[k] then return false end end for k in pairs(b) do if not a[k] then return false end end return true end
+local reference = liveSet()
+freshClient(); replay(msgsB, "Kaiju Peer"); replay(msgsA, "Raidboss Lead")
+check("reverse arrival order: same entries", sameSet(liveSet(), reference))
+freshClient()
+for i = 1, math.max(#msgsA, #msgsB) do
+    if msgsA[i] then replay({ msgsA[i] }, "Raidboss Lead") end
+    if msgsB[i] then replay({ msgsB[i] }, "Kaiju Peer") end
+end
+check("interleaved arrival order: same entries", sameSet(liveSet(), reference))
+freshClient()
+for i = #msgsA, 1, -1 do replay({ msgsA[i] }, "Raidboss Lead") end
+for i = #msgsB, 1, -1 do replay({ msgsB[i] }, "Kaiju Peer") end
+check("each client's messages backwards: same entries", sameSet(liveSet(), reference))
+
+-- The second client scanned later and saw three more lines: those stay, nothing is doubled
+M.bank.log[1] = {}
+freshClient()
+for i = 1, 4 do put("deposit", ME, SILK, 20) end
+put("deposit", ME, BOLT, 20)
+local early = captureSent(function() scan() end)
+freshClient()
+put("deposit", ME, SILK, 20); put("withdraw", ME, SILK, 20); put("deposit", ME, SILK, 20)
+local late = captureSent(function() scan() end)
+replay(early, "Raidboss Lead")
+check("later client keeps the extra lines: 6 silk in, 1 out", items(4306, "IN") == 6 and items(4306, "OUT") == 1 and items(4339, "IN") == 1)
+freshClient(); replay(late, "Kaiju Peer"); replay(early, "Raidboss Lead")
+check("same from a third client", items(4306, "IN") == 6 and items(4306, "OUT") == 1 and items(4339, "IN") == 1)
+
+-- 8) Bank check: your real log after a guild reset (early cloth lines already scrolled off)
+freshClient()
+M.bank.log[1] = {}; M.bank.moneylog = {}
+local LME = "|cff1eff00|Hitem:10938::::::::60:::::|h[Lesser Magic Essence]|h|r"
+for _, l in ipairs({
+    { "deposit", SHARD, 9 }, { "deposit", LME, 5 }, { "withdraw", SILK, 20 }, { "withdraw", SILK, 20 },
+    { "withdraw", SILK, 20 }, { "withdraw", SILK, 20 }, { "deposit", BOLT, 20 }, { "deposit", SILK, 20 },
+    { "withdraw", SILK, 20 }, { "deposit", SILK, 20 } }) do
+    put(l[1], ME, l[2], l[3])
+end
+scan()
+VM.db.inventory = { lastScan = M.epoch, gold = 0, tabs = { [1] = { items = {
+    [4306] = { itemID = 4306, name = "Silk Cloth", count = 80 },
+    [4339] = { itemID = 4339, name = "Bolt of Silk Cloth", count = 20 },
+    [2592] = { itemID = 2592, name = "Wool Cloth", count = 40 },
+    [10978] = { itemID = 10978, name = "Small Glimmering Shard", count = 9 },
+    [10938] = { itemID = 10938, name = "Lesser Magic Essence", count = 5 },
+} } } }
+local chk = VM.BankLog:GetBankCheck()
+local byName = {} for _, r in ipairs(chk and chk.rows or {}) do byName[r.name] = r.diff end
+check("bank check finds 7 silk and 2 wool deposits missing, nothing else",
+    chk and not chk.stale and byName["Silk Cloth"] == 140 and byName["Wool Cloth"] == 40 and #chk.rows == 2)
+VM.BankLog:AddMissing("4306", 140, ME)
+VM.BankLog:AcceptAsStock("2592", 40)
+chk = VM.BankLog:GetBankCheck()
+check("after adding the missing silk and accepting the wool: nothing left", chk and #chk.rows == 0)
+check("the added silk is in the Ledger", items(4306, "IN") == 3)
+-- Hiding the added entry makes the difference show again
+for id, tx in pairs(VM.db.ledger) do if tx.note == "Added from the bank check" then VM.Ledger:DeleteTransaction(id) end end
+chk = VM.BankLog:GetBankCheck()
+check("hidden added entry is not counted", chk and #chk.rows == 1)
+
+-- The Ledger shows the bank check only when something is off; the window fixes it
+VM.UI:Toggle(); VM.UI:SelectTab(3); M.advance(1)
+local p3 = _G["VaultManagerMainFrame"].panels[3]
+check("Ledger shows the bank check button for the open issue", p3.bankCheckBtn:IsShown())
+VM.UI:OpenBankCheck(); M.advance(1)
+local bc = _G["VaultManagerBankCheck"]
+check("bank check window lists it", bc and bc.rows[1]:IsShown() and bc.rows[1].data and bc.rows[1].data.diff == 140)
+bc.rows[1].stockBtn:Click()
+check("starting stock clears it and the button goes away", not bc.rows[1]:IsShown() and not p3.bankCheckBtn:IsShown())
+-- Show hidden lists the hidden entry; Restore brings it back for everyone
+p3.showHiddenCb:SetChecked(true); p3.showHiddenCb:Click(); M.advance(1)
+local restoreRow
+for _, r in ipairs(p3.scroll.rows) do if r:IsShown() and r.actionMode == "RESTORE" then restoreRow = r end end
+check("Show hidden lists the hidden entry with Restore", restoreRow ~= nil and restoreRow.actionBtn:IsShown())
+local hiddenId = restoreRow and restoreRow.txData.id
+if restoreRow then restoreRow.actionBtn:Click() end
+check("Restore brings it back", hiddenId and not VM.db.ledger[hiddenId].deleted)
+p3.showHiddenCb:SetChecked(false); p3.showHiddenCb:Click()
+VM.UI:Toggle()
+
+-- 9) More lines than the log shows passed unseen: they are recorded as a new numbering
+freshClient()
+M.bank.log[1] = {}
+for i = 1, 5 do put("deposit", ME, SHARD, 9) end
+scan()
+for i = 1, 30 do put("deposit", "Raidboss Lead", WOOL, i) end
+cap(25)
+scan()
+check("after a gap, the visible new lines are recorded", items(2592, "IN") == 25 and items(10978, "IN") == 5)
+M.dumpErrors("final")

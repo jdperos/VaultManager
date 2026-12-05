@@ -151,8 +151,8 @@ end
 
 if StaticPopupDialogs then
     StaticPopupDialogs["VAULTMANAGER_DELETE_TX"] = {
-        text = "Delete this Ledger entry for all guild members?\n\n%s\n\nThe deletion is synced as a tombstone and the entry will not be re-imported from the Guild Bank log.",
-        button1 = "Delete",
+        text = "Hide this Ledger entry for all guild members?\n\n%s\n\nIt no longer counts in the Ledger and Ranking and is not imported again from the Guild Bank log. Turn on \"Show hidden\" in the Ledger to see hidden entries and restore them.",
+        button1 = "Hide",
         button2 = "Cancel",
         OnAccept = function(self, data)
             local d = data or self.data
@@ -3695,9 +3695,32 @@ function UI:BuildLedgerPanel(panel)
     end)
     panel.hideLegacyCb = hideLegacyCb
 
+    -- Hidden entries (hidden by an officer) listed at the bottom, with Restore
+    local showHiddenCb = CreateFrame("CheckButton", nil, filterStrip, "UICheckButtonTemplate")
+    showHiddenCb:SetSize(20, 20)
+    showHiddenCb:SetPoint("LEFT", 398, 0)
+    showHiddenCb:SetChecked(STATE.ledgerShowHidden or false)
+    showHiddenCb.label = filterStrip:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    showHiddenCb.label:SetPoint("LEFT", showHiddenCb, "RIGHT", 4, 0)
+    showHiddenCb.label:SetText("Show hidden")
+    showHiddenCb:SetScript("OnClick", function(cb)
+        STATE.ledgerShowHidden = cb:GetChecked() and true or false
+        UI:RefreshLedger()
+    end)
+    AttachHelp(showHiddenCb, "List the entries officers have hidden, at the bottom of the Ledger. Officers can restore them.")
+    panel.showHiddenCb = showHiddenCb
+
     local toggleAllBtn = CreateModernButton(filterStrip, 84, 22, "Expand All")
     toggleAllBtn:SetPoint("RIGHT", -6, 0)
     panel.helpBtn = AddTabHelpButton(filterStrip, "LEDGER", toggleAllBtn, "RIGHT", "LEFT", -6, 0)
+
+    -- Only shown (to officers) when the bank's contents and the Ledger disagree
+    local bankCheckBtn = CreateModernButton(filterStrip, 112, 22, "Bank check", THEME.red)
+    bankCheckBtn:SetPoint("RIGHT", panel.helpBtn or toggleAllBtn, "LEFT", -8, 0)
+    bankCheckBtn:SetScript("OnClick", function() UI:OpenBankCheck() end)
+    AttachHelp(bankCheckBtn, "The Guild Bank holds different amounts than the Ledger explains, usually because log lines scrolled away before anyone with Vault Manager saw them. Click to review and fix.")
+    bankCheckBtn:Hide()
+    panel.bankCheckBtn = bankCheckBtn
     toggleAllBtn:SetScript("OnClick", function()
         local anyCollapsed = false
         for _, mainKey in ipairs(panel.visibleMainKeys or {}) do
@@ -3748,12 +3771,12 @@ local function CreateLedgerRow(content)
     row.actionBtn = CreateModernButton(row, 108, 20, "Reassign", THEME.accent)
     row.actionBtn:SetPoint("RIGHT", -8, 0)
 
-    row.deleteBtn = CreateModernButton(row, 20, 20, "X", THEME.red)
+    row.deleteBtn = CreateModernButton(row, 40, 20, "Hide", THEME.red)
     row.deleteBtn:SetPoint("RIGHT", -8, 0)
     row.deleteBtn:Hide()
 
     row.pairBtn = CreateModernButton(row, 52, 20, "Pair", THEME.gold)
-    row.pairBtn:SetPoint("RIGHT", -32, 0)
+    row.pairBtn:SetPoint("RIGHT", -52, 0)
     row.pairBtn:Hide()
     row.pairBtn:HookScript("OnEnter", function(selfBtn)
         if selfBtn.tooltipText then
@@ -3789,7 +3812,12 @@ local function CreateLedgerRow(content)
     row.actionBtn:SetScript("OnClick", function(selfBtn)
         local tx = row.txData
         if not tx or tx.isDerived then return end
-        if row.actionMode == "ASSIGN_UNATTRIBUTED" then
+        if row.actionMode == "RESTORE" then
+            if VM.Ledger:RestoreTransaction(tx.id) then
+                VM:Print("Entry restored for everyone: " .. DescribeTxPlain(tx))
+            end
+            return
+        elseif row.actionMode == "ASSIGN_UNATTRIBUTED" then
             UI:OpenRosterPicker(selfBtn, false, function(chosenName, guildCat)
                 VM.Ledger:AssignUnattributed(tx.id, chosenName, guildCat)
             end, true)
@@ -3875,9 +3903,20 @@ function UI:RefreshLedger()
     local uiPrefs = GetUIPrefs()
     if panel.ffaToggle then panel.ffaToggle:SetChecked(uiPrefs.includeFFA ~= false) end
     if panel.hideLegacyCb then panel.hideLegacyCb:SetChecked(uiPrefs.hideLegacyLedger or false) end
+    if panel.showHiddenCb then panel.showHiddenCb:SetChecked(STATE.ledgerShowHidden or false) end
+    if panel.bankCheckBtn then
+        local issues = (isOff and VM.BankLog and VM.BankLog.CountIssues) and VM.BankLog:CountIssues() or 0
+        if issues > 0 then
+            panel.bankCheckBtn:SetText(string.format("Bank check (%d)", issues))
+            panel.bankCheckBtn:Show()
+        else
+            panel.bankCheckBtn:Hide()
+        end
+    end
 
     for _, r in ipairs(panel.scroll.rows) do r:Hide() end
     if panel.scroll.legacyHeader then panel.scroll.legacyHeader:Hide() end
+    if panel.scroll.hiddenHeader then panel.scroll.hiddenHeader:Hide() end
 
     local useHist = nil -- values are always at the current AH price
     local hideLegacy = uiPrefs.hideLegacyLedger or false
@@ -4124,7 +4163,7 @@ function UI:RefreshLedger()
                     local rightEdge = -8
                     if showDelete then
                         sub.deleteBtn:Show()
-                        rightEdge = -32
+                        rightEdge = -52
                     end
                     if showPair then
                         sub.pairBtn:ClearAllPoints()
@@ -4182,7 +4221,180 @@ function UI:RefreshLedger()
         end
     end
 
+    -- Hidden entries (Show hidden): newest hidden first, officers can restore them
+    if STATE.ledgerShowHidden and VM.Ledger.GetRecentlyDeleted then
+        local hidden = VM.Ledger:GetRecentlyDeleted(24 * 3650)
+        local hdr = panel.scroll.hiddenHeader
+        if not hdr then
+            hdr = CreateFrame("Frame", nil, content, "BackdropTemplate")
+            hdr:SetSize(732, 24)
+            ApplyModernBackdrop(hdr, THEME.rowLegacy, THEME.border)
+            hdr.text = hdr:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            hdr.text:SetPoint("LEFT", 8, 0)
+            panel.scroll.hiddenHeader = hdr
+        end
+        y = y + 4
+        hdr:ClearAllPoints()
+        hdr:SetPoint("TOPLEFT", 4, -y)
+        hdr.text:SetText(string.format("|cff888888Hidden entries (%d)|r  |cff666666— not counted in the Ledger or Ranking|r", #hidden))
+        hdr:Show()
+        y = y + 26
+        for _, tx in ipairs(hidden) do
+            if LedgerTxMatchesSearch(tx, q) then
+                local sub = AcquireRow()
+                local subBg = THEME.rowLegacy
+                sub.baseBg = subBg
+                sub.groupMainKey = nil
+                sub.txData = tx
+                sub.showItemTooltip = not (tx.itemID == 0 or tx.itemLink == "GOLD")
+                sub.actionMode = nil
+                sub:SetBackdropColor(subBg[1], subBg[2], subBg[3], subBg[4])
+                sub:SetBackdropBorderColor(0, 0, 0, 0)
+                sub:ClearAllPoints()
+                sub:SetPoint("TOPLEFT", 4, -y)
+                sub.expandBtn:Hide()
+                sub.nameText:Hide()
+                sub.donatedText:Hide()
+                sub.receivedText:Hide()
+                sub.deleteBtn:Hide()
+                sub.pairBtn:Hide()
+                sub.subText:Show()
+                local isGold = (tx.itemID == 0 or tx.itemLink == "GOLD")
+                local what = isGold and VM:FormatMoney((tx.unitPriceAtTime or 0) * (tx.count or 1))
+                    or string.format("%dx %s", tonumber(tx.count) or 1, tx.itemName or "Item")
+                sub.subText:SetText(string.format("|cff808080%s [%s] %s: %s  — hidden %s|r",
+                    date("%d/%m %H:%M", tx.timestamp or 0), tx.type == "OUT" and "OUT" or "IN",
+                    tostring(tx.player), what, date("%d/%m %H:%M", tx.updatedAt or 0)))
+                if isOff then
+                    sub.actionMode = "RESTORE"
+                    sub.actionBtn:SetText("Restore")
+                    sub.actionBtn:ClearAllPoints()
+                    sub.actionBtn:SetPoint("RIGHT", -8, 0)
+                    sub.actionBtn:Show()
+                else
+                    sub.actionBtn:Hide()
+                end
+                sub.subText:SetWidth(570)
+                y = y + 25
+            end
+        end
+    end
+
     content:SetHeight(math.max(1, y))
+end
+
+--------------------------------------------------------------------------------
+-- Bank check: what the Guild Bank holds against what the Ledger explains (officers)
+--------------------------------------------------------------------------------
+local bankCheckFrame
+
+function UI:OpenBankCheck()
+    if not VM:IsOfficer() or not VM.BankLog then return end
+    if not bankCheckFrame then
+        local f = CreateFrame("Frame", "VaultManagerBankCheck", UIParent, "BackdropTemplate")
+        f:SetSize(560, 360)
+        f:SetPoint("CENTER")
+        f:SetFrameStrata("DIALOG")
+        f:EnableMouse(true)
+        f:SetMovable(true)
+        f:RegisterForDrag("LeftButton")
+        f:SetScript("OnDragStart", f.StartMoving)
+        f:SetScript("OnDragStop", f.StopMovingOrSizing)
+        ApplyModernBackdrop(f, THEME.bg or { 0.06, 0.07, 0.09, 0.97 }, THEME.border)
+        f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+        f.title:SetPoint("TOPLEFT", 14, -12)
+        f.title:SetText("Bank check")
+        f.intro = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        f.intro:SetPoint("TOPLEFT", 14, -38)
+        f.intro:SetWidth(530)
+        f.intro:SetJustifyH("LEFT")
+        f.intro:SetText("The Guild Bank holds different amounts than the Ledger explains. This happens when log lines scroll away (the game keeps the last 25) before anyone with Vault Manager sees them. "
+            .. "Add the missing deposit or withdrawal for the member who made it, or accept the amount as stock the bank already had before tracking started (this computer only).")
+        local close = CreateModernButton(f, 22, 22, "X", THEME.red)
+        close:SetPoint("TOPRIGHT", -8, -8)
+        close:SetScript("OnClick", function() f:Hide() end)
+        f.rows = {}
+        for i = 1, 8 do
+            local r = CreateFrame("Frame", nil, f, "BackdropTemplate")
+            r:SetSize(532, 26)
+            r:SetPoint("TOPLEFT", 14, -96 - (i - 1) * 28)
+            ApplyModernBackdrop(r, (i % 2 == 0) and THEME.rowEven or THEME.rowOdd, { 0, 0, 0, 0 })
+            r.text = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            r.text:SetPoint("LEFT", 8, 0)
+            r.text:SetWidth(290)
+            r.text:SetJustifyH("LEFT")
+            r.addBtn = CreateModernButton(r, 120, 20, "Add deposit...", THEME.green)
+            r.addBtn:SetPoint("RIGHT", -96, 0)
+            r.stockBtn = CreateModernButton(r, 86, 20, "Starting stock")
+            r.stockBtn:SetPoint("RIGHT", -6, 0)
+            r.addBtn:SetScript("OnClick", function(selfBtn)
+                local row = r.data
+                if not row then return end
+                UI:OpenRosterPicker(selfBtn, false, function(chosen)
+                    if not chosen or chosen == "" or chosen == "GUILD" then return end
+                    if VM.BankLog:AddMissing(row.key, row.diff, chosen) then
+                        VM:Print(string.format("Added to the Ledger: %s %s by %s.",
+                            row.diff > 0 and "deposit of" or "withdrawal of",
+                            row.key == "GOLD" and VM:FormatMoney(math.abs(row.diff)) or (math.abs(row.diff) .. "x " .. row.name), chosen))
+                    end
+                    UI:RefreshBankCheck()
+                end)
+            end)
+            r.stockBtn:SetScript("OnClick", function()
+                local row = r.data
+                if not row then return end
+                VM.BankLog:AcceptAsStock(row.key, row.diff)
+                UI:RefreshBankCheck()
+            end)
+            AttachHelp(r.stockBtn, "Count this amount as stock the Guild Bank already had before tracking started. Nothing is added to the Ledger; only this computer remembers it.")
+            r:Hide()
+            f.rows[i] = r
+        end
+        f.more = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        f.more:SetPoint("BOTTOMLEFT", 14, 12)
+        bankCheckFrame = f
+    end
+    bankCheckFrame:Show()
+    self:RefreshBankCheck()
+end
+
+function UI:RefreshBankCheck()
+    local f = bankCheckFrame
+    if not f or not f:IsShown() then
+        if self.RefreshLedger then self:RefreshLedger() end
+        return
+    end
+    local check = VM.BankLog:GetBankCheck()
+    local rows = {}
+    if check and not check.stale then
+        for _, r in ipairs(check.rows) do rows[#rows + 1] = r end
+        if check.goldDiff ~= 0 then
+            table.insert(rows, 1, { key = "GOLD", name = "Gold", diff = check.goldDiff })
+        end
+    end
+    for i, r in ipairs(f.rows) do
+        local row = rows[i]
+        r.data = row
+        if row then
+            local amount = (row.key == "GOLD") and VM:FormatMoney(math.abs(row.diff)) or tostring(math.abs(row.diff))
+            r.text:SetText(string.format("%s: bank holds %s %s %s",
+                row.name, amount, row.diff > 0 and "|cff44dd77more|r" or "|cffff5555less|r", "than the Ledger explains"))
+            r.addBtn:SetText(row.diff > 0 and "Add deposit..." or "Add withdrawal...")
+            r:Show()
+        else
+            r:Hide()
+        end
+    end
+    if check and check.stale then
+        f.more:SetText("Open the Guild Bank once so the bank's contents are up to date, then check again.")
+    elseif #rows == 0 then
+        f.more:SetText("|cff44dd77Everything in the Guild Bank is accounted for.|r")
+    elseif #rows > #f.rows then
+        f.more:SetText(string.format("%d more after fixing these.", #rows - #f.rows))
+    else
+        f.more:SetText("")
+    end
+    if self.RefreshLedger then self:RefreshLedger() end
 end
 
 --------------------------------------------------------------------------------
