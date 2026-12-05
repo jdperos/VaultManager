@@ -1396,6 +1396,13 @@ function Comms:OnMessageReceived(msg, sender)
             local txAction = VM:NormalizeAction(tx.type)
             local txActor = VM:CanonicalActor(tx.rawSender or tx.player)
             local WINDOW_48H = 172800
+            -- Only an entry recorded by a different scanner can be a copy of this one: a scanner never
+            -- imports the same log line twice, so its identical entries (e.g. four 20x Silk Cloth
+            -- withdrawals) are separate log lines. Same rule as Ledger:CleanupDuplicates.
+            local txScanner = VM:NormalizeName(tx.officer or "")
+            local function OtherScanner(exTx)
+                return VM:NormalizeName(exTx.officer or "") ~= txScanner
+            end
 
             if isGold then
                 local txCopper = (tx.unitPriceAtTime or 0) * (tx.count or 1)
@@ -1407,7 +1414,7 @@ function Comms:OnMessageReceived(msg, sender)
                             local exAction = VM:NormalizeAction(exTx.type)
                             local exActor = VM:CanonicalActor(exTx.rawSender or exTx.player)
                             local exCopper = (exTx.unitPriceAtTime or 0) * (exTx.count or 1)
-                            if txAction == exAction and txActor == exActor and txCopper == exCopper then
+                            if txAction == exAction and txActor == exActor and txCopper == exCopper and OtherScanner(exTx) then
                                 if math.abs((exTx.timestamp or 0) - (tx.timestamp or 0)) <= WINDOW_48H then
                                     existing = exTx
                                     tx.id = exTx.id
@@ -1431,7 +1438,7 @@ function Comms:OnMessageReceived(msg, sender)
                             local exActor = VM:CanonicalActor(exTx.rawSender or exTx.player)
                             local exItemKey = VM:NormalizeItemKey(exTx.itemID, exTx.itemLink, exTx.itemName)
                             local exCount = tonumber(exTx.count or 1)
-                            if txAction == exAction and txActor == exActor and txItemKey == exItemKey and txCount == exCount then
+                            if txAction == exAction and txActor == exActor and txItemKey == exItemKey and txCount == exCount and OtherScanner(exTx) then
                                 if math.abs((exTx.timestamp or 0) - (tx.timestamp or 0)) <= WINDOW_48H then
                                     existing = exTx
                                     tx.id = exTx.id
