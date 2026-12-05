@@ -1485,6 +1485,8 @@ function Comms:OnMessageReceived(msg, sender)
             VM.db.ledger[tx.id] = tx
             -- A copy of a bank log line known under two numberings stays hidden (BankLog:Reconcile)
             if VM.BankLog and VM.BankLog.ApplyLineDup then VM.BankLog:ApplyLineDup(tx) end
+            -- ... also when its line is already claimed by another entry (it arrived after the merge)
+            if VM.BankLog and VM.BankLog.CheckLineEntry then VM.BankLog:CheckLineEntry(tx, true) end
             if VM.Ledger and VM.Ledger.InvalidateRequestIndex then VM.Ledger:InvalidateRequestIndex() end
             MarkDataReceived()
             ScheduleUIRefresh()

@@ -392,6 +392,39 @@ VM.BankLog:ReconcileAll(true)
 check("after the login merge: one entry, Google Yahoo's", bagOut() == 1 and bagOut(function(tx) return tx.player == GY and tx.rawSender == GY end) == 1)
 check("bank totals count the bag lines once", VM.db.bankLog.totals.items["14046"] == 1)
 
+-- What an earlier build left on a client that received those lines one by one: the named read's
+-- numbering was merged early, its bag line dropped as conflicting, its entry kept. At login the
+-- entry is checked against the line its id points at, which another entry already claims.
+setup12()
+scan()
+local segA = next(VM.db.bankLog.streams.T1)
+local unknownId
+for id, tx in pairs(VM.db.ledger) do if tx.itemID == 14046 and tx.type == "OUT" then unknownId = id end end
+local bagPos = tonumber(unknownId:match("_(%d+)$"))
+local copy = {}
+for k, v in pairs(VM.db.ledger[unknownId]) do copy[k] = v end
+copy.id, copy.player, copy.rawSender, copy.attributedTo = "Lzzzzzz_T1_" .. (bagPos - 1), GY, GY, GY
+VM.db.ledger[copy.id] = copy
+local misfit = {}
+for k, v in pairs(copy) do misfit[k] = v end
+misfit.id, misfit.itemID, misfit.count, misfit.type = "Lzzzzzz_T1_" .. (bagPos - 2), 4306, 20, "IN"
+VM.db.ledger[misfit.id] = misfit
+VM.db.bankLog.anchorMap = { T1 = { zzzzzz = { to = segA, d = 1 } } }
+check("(earlier build, lines received one by one: one numbering, two entries)", bagOut() == 2)
+VM.BankLog:ReconcileAll(true)
+check("after login: one entry, Google Yahoo's, the copy hidden",
+    bagOut() == 1 and bagOut(function(tx) return tx.player == GY and tx.rawSender == GY end) == 1 and VM.db.ledger[copy.id].deleted)
+check("an entry that does not fit the line its id points at is left alone", not VM.db.ledger[misfit.id].deleted)
+-- The same when the copy only arrives by sync after the merge
+VM.db.ledger[copy.id] = nil
+VM.db.bankLog.lineDups = {}
+VM.db.ledger[unknownId].rawSender = "UNATTRIBUTED"
+copy.deleted, copy.dupOf, copy.lineDup = false, nil, nil
+copy.updatedAt = time() + 5
+local sentCopy = captureSent(function() VM.Comms:BroadcastTransaction(copy) end)
+replay(sentCopy, "Raidboss Lead")
+check("copy arriving by sync after the merge is hidden", bagOut() == 1 and VM.db.ledger[copy.id] and VM.db.ledger[copy.id].deleted)
+
 -- An item the game did not know yet ("Unknown Item"), read later with its link
 freshClient()
 M.bank.log[1] = {}

@@ -1658,18 +1658,76 @@ function BankLog:KeepFirstBooking(rec, x, quiet)
     if x < rec.x then keep, drop = x, rec.x end
     rec.x = keep
     -- The kept copy was booked without a name (read before the game knew it): it takes the
-    -- other copy's attribution, including an officer's reassignment
+    -- other copy's attribution, including an officer's reassignment, and the log name it read
     local kt, dt = VM.db.ledger[keep], VM.db.ledger[drop]
-    if kt and dt and not dt.lineDup and kt.player == "UNATTRIBUTED"
-        and dt.player and dt.player ~= "" and dt.player ~= "UNATTRIBUTED" then
-        kt.player, kt.attributedTo, kt.guildCategory = dt.player, dt.attributedTo or dt.player, dt.guildCategory
-        if dt.rawSender and dt.rawSender ~= "" and dt.rawSender ~= "UNATTRIBUTED" then kt.rawSender = dt.rawSender end
-        kt.updatedAt = time()
-        if not quiet and VM.Comms then VM.Comms:BroadcastTransaction(kt) end
+    if kt and dt and not dt.lineDup then
+        local changed = false
+        if kt.player == "UNATTRIBUTED" and dt.player and dt.player ~= "" and dt.player ~= "UNATTRIBUTED" then
+            kt.player, kt.attributedTo, kt.guildCategory = dt.player, dt.attributedTo or dt.player, dt.guildCategory
+            changed = true
+        end
+        if (not kt.rawSender or kt.rawSender == "" or kt.rawSender == "UNATTRIBUTED")
+            and dt.rawSender and dt.rawSender ~= "" and dt.rawSender ~= "UNATTRIBUTED" then
+            kt.rawSender = dt.rawSender
+            changed = true
+        end
+        if changed then
+            kt.updatedAt = time()
+            if not quiet and VM.Comms then VM.Comms:BroadcastTransaction(kt) end
+        end
     end
     self:MarkLineDuplicate(drop, keep)
     -- An entry hidden earlier as a copy of the one now dropped is not un-hidden: both copies of one
     -- line were never both meant to count
+end
+
+-- Whether an entry can be the booking of a line (same direction, item and count, or gold)
+local function EntryFitsLine(tx, k)
+    local kind, _, item, n = ParseKey(k)
+    if not kind or not tx then return false end
+    local isGold = (tx.itemLink == "GOLD")
+    if (item == "GOLD") ~= isGold then return false end
+    if kind == "D" and tx.type ~= "IN" then return false end
+    if (kind == "W" or kind == "R" or kind == "F" or kind == "B") and tx.type ~= "OUT" then return false end
+    if isGold then return true end
+    if math.abs(tonumber(tx.count) or 0) ~= math.abs(n) then return false end
+    local id = tonumber(tx.itemID) or 0
+    if id > 0 and not IsUnknownItem(item) and tostring(id) ~= item then return false end
+    return true
+end
+
+-- An entry whose line (found through its id, also after its numbering was merged into another)
+-- is already claimed by another entry: one line, two entries. The id that sorts first stays, as
+-- when two copies meet in Reconcile. Happens when the entry arrives after the merge, or when an
+-- earlier build dropped the line (a read with the name met one without it).
+function BankLog:CheckLineEntry(tx, quiet)
+    if not tx or tx.lineDup or type(tx.id) ~= "string" then return end
+    local anchor, stream, pos = tx.id:match("^L(%w+)_(%u%w*)_(%-?%d+)$")
+    if not anchor or stream == "ADD" then return end
+    local s = self:Store()
+    if not s or not s.streams[stream] then return end
+    local a2, p2 = self:ResolveAnchor(stream, anchor, tonumber(pos))
+    local seg = s.streams[stream][a2]
+    local rec = seg and seg.lines[p2]
+    if not rec or not rec.x or rec.x == tx.id then return end
+    if not EntryFitsLine(tx, rec.k) then
+        VM:LogDebug(string.format("BankLog: %s points at %s/%s/%d (%s), which does not fit it", tx.id, stream, a2, p2, tostring(rec.k)))
+        return
+    end
+    self:KeepFirstBooking(rec, tx.id, quiet)
+end
+
+function BankLog:CheckLineEntries(quiet)
+    if not (VM.db and VM.db.ledger) then return end
+    local ids = {}
+    for id, tx in pairs(VM.db.ledger) do
+        if not tx.lineDup and VM:IsLineTxId(id) then ids[#ids + 1] = id end
+    end
+    table.sort(ids)
+    for _, id in ipairs(ids) do
+        local tx = VM.db.ledger[id]
+        if tx and not tx.lineDup then self:CheckLineEntry(tx, quiet) end
+    end
 end
 
 -- Re-apply a line duplicate's hiding after its entry was replaced by a sync update
@@ -1761,13 +1819,15 @@ function BankLog:UpgradeEntry(tx, name, item, quiet)
     return changed
 end
 
--- Every stream (at login: numberings that could not be lined up before are merged now)
+-- Every stream (at login: numberings that could not be lined up before are merged now), then
+-- every entry against the line it belongs to
 function BankLog:ReconcileAll(quiet)
     local s = self:Store()
     if not s then return end
     for stream in pairs(s.streams) do
         if stream ~= "ADD" then self:Reconcile(stream, quiet) end
     end
+    self:CheckLineEntries(quiet)
 end
 
 function BankLog:Reconcile(stream, quiet)
