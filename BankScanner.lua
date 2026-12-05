@@ -1872,12 +1872,15 @@ function BankLog:AddMissing(key, amount, member)
         if amount > 0 then
             tx = VM:WithTxId(id, function() return VM.Ledger:RecordDeposit(who, itemID, link, amount, "BANK_LOG", now, 1, false) end)
         else
+            -- Booked like a scanned withdrawal: free on a Free-for-All tab, else at full value
+            local isFFA = (VM:GetTabRule(1).mode == "FREE")
             tx = {
                 id = id, type = "OUT", player = who, rawSender = who, attributedTo = who,
                 itemID = itemID, itemLink = link, itemName = name, count = -amount,
                 unitPriceAtTime = VM:GetEffectiveLivePrice(itemID, link, 0), chargedUnitPrice = 0,
-                priceMode = "DIRECT", timestamp = now, updatedAt = time(), officer = VM:GetPlayerName(),
-                source = "BANK_LOG", isFFA = false, tab = 1, isManual = false, deleted = false,
+                chargedTotalPrice = isFFA and 0 or nil, priceMode = isFFA and "FREE" or "DIRECT",
+                timestamp = now, updatedAt = time(), officer = VM:GetPlayerName(),
+                source = isFFA and "FFA_SCAN" or "BANK_LOG", isFFA = isFFA, tab = 1, isManual = false, deleted = false,
             }
             VM.db.ledger[id] = tx
         end
