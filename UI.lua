@@ -5567,6 +5567,36 @@ function UI:BuildSettingsPanel(panel)
     panel.unpurchasedNote = unpurchased
     table.insert(admItems, unpurchased)
 
+    -- Officer ranks. Normally derived from Guild Control (Officer Chat), but some clients cannot read
+    -- rank permissions; then the Guild Master / officer rank picks the ranks here. The choice is
+    -- shared with every member (ORANKS) and survives logins on other computers via the HELLO sync.
+    table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Officer ranks|r"))
+    local rRanks = MakeSettingRow(adm, "Officer ranks", "Ranks that get Vault Manager's officer functions. The Guild Master and the rank below always do. Set automatically from Guild Control when your game client reports rank permissions; otherwise tick them here.", 56)
+    rRanks.desc:SetWidth(290)
+    panel.rankChecks = {}
+    for i = 1, 10 do
+        local cb = CreateFrame("CheckButton", nil, rRanks, "UICheckButtonTemplate")
+        cb:SetSize(20, 20)
+        local col, rowN = (i - 1) % 3, math.floor((i - 1) / 3)
+        cb:SetPoint("TOPLEFT", 316 + col * 132, -6 - rowN * 22)
+        cb.label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        cb.label:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+        cb.label:SetWidth(110)
+        cb.label:SetWordWrap(false)
+        cb.label:SetJustifyH("LEFT")
+        cb:SetScript("OnClick", function(selfCb)
+            if selfCb.rankIndex and VM:IsAdmin() then
+                VM:SetOfficerRank(selfCb.rankIndex, selfCb:GetChecked() and true or false)
+            end
+            UI:RefreshSettings()
+        end)
+        AttachHelp(cb, "Members of this rank can approve, withdraw and deliver requests and correct the Ledger, but cannot change Guild Configuration. Shared with every member automatically.")
+        cb:Hide()
+        panel.rankChecks[i] = cb
+    end
+    panel.rankRow = rRanks
+    table.insert(admItems, rRanks)
+
     table.insert(admItems, MakeGroupTitle(adm, "|cff26a6f2Maintenance|r"))
     local rReset = MakeSettingRow(adm, "Guild-wide reset", " ")
     rReset.desc:SetWidth(440)
@@ -5671,6 +5701,44 @@ function UI:RefreshSettings()
             panel.maintDesc:SetText(string.format("|cffffaa00Reset requested by %s, waiting for the Guild Master's approval.|r", pending.by or "?"))
         else
             panel.maintDesc:SetText("Clears Ledger, requests and vault for everyone. Requested by the Guild Master or officer rank (type RESET), approved by the Guild Master (type RESET).")
+        end
+    end
+
+    -- Officer ranks: editable only by admins, and only for ranks whose permissions the client cannot
+    -- read (rights == nil). Readable ranks follow Guild Control via VM:SyncOfficerRanksFromGame.
+    if panel.rankChecks then
+        local ranks = VM:GetGuildRankList()
+        -- Reading rights switches the Guild Control rank selection, so only probe while the panel is shown
+        local canProbe = isAdmin and panel:IsVisible()
+        local shown = 0
+        for i, cb in ipairs(panel.rankChecks) do
+            local r = ranks[i]
+            if r then
+                shown = shown + 1
+                cb.rankIndex = r.index
+                local fixed = VM:IsAdminRank(r.index)
+                local rights = nil
+                if canProbe and not fixed then rights = VM:RankHasOfficerRights(r.index) end
+                local suffix = ""
+                if rights == true then
+                    suffix = " |cff666666(Guild Control)|r"
+                elseif rights == false then
+                    suffix = " |cff666666(no officer rights)|r"
+                end
+                cb.label:SetText(r.name .. suffix)
+                cb:SetChecked(VM:IsOfficerRank(r.index))
+                local editable = isAdmin and not fixed and rights == nil
+                if cb.SetEnabled then cb:SetEnabled(editable) end
+                local c = editable and 1 or 0.6
+                cb.label:SetTextColor(c, c, c)
+                cb:Show()
+            else
+                cb.rankIndex = nil
+                cb:Hide()
+            end
+        end
+        if panel.rankRow then
+            panel.rankRow.minHeight = 14 + math.ceil(shown / 3) * 22
         end
     end
 

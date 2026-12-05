@@ -58,7 +58,8 @@ recv(string.format("TX|FAKE2|OUT|Mango Tidecaller|0|1|500000|0|%d|Mango|REFUND|G
 check("member PAYMENT/REFUND messages ignored", VM.db.ledger.FAKE1 == nil and VM.db.ledger.FAKE2 == nil)
 M.dumpErrors("final")
 
--- 5) Officer ranks follow the game automatically (Officer Chat in Guild Control), no Settings option
+-- 5) Officer ranks follow the game automatically (Officer Chat in Guild Control); the Settings
+--    option only edits ranks whose permissions the client cannot read
 local rankFlags = { [3] = { true, true, true } }   -- rank order 3 = Raid Leader has officer chat
 _G.GuildControlSetRank = function(order) _G.__selRank = order end
 _G.GuildControlGetRankFlags = function() local f = rankFlags[_G.__selRank] or { true, true, false } return unpack(f) end
@@ -74,7 +75,24 @@ VM:SetOfficerRank(2, true)
 VM:SyncOfficerRanksFromGame(true)
 check("unknown permissions leave the list unchanged", VM:IsOfficerRank(2))
 VM.UI:Toggle(); VM.UI:SelectTab(6); M.advance(1)
-check("no officer rank section in Settings", _G["VaultManagerMainFrame"].panels[6].rankChecks == nil or type(_G["VaultManagerMainFrame"].panels[6].rankChecks) ~= "table" or #_G["VaultManagerMainFrame"].panels[6].rankChecks == 0)
+local p6 = _G["VaultManagerMainFrame"].panels[6]
+local cbRank = {}
+for _, cb in ipairs(p6.rankChecks or {}) do if cb.rankIndex then cbRank[cb.rankIndex] = cb end end
+check("officer rank section in Settings", cbRank[2] ~= nil and cbRank[3] ~= nil)
+check("admin ranks are fixed", cbRank[1] ~= nil and cbRank[1]:GetChecked() and not cbRank[1]:IsEnabled())
+check("unreadable permissions: rank shown ticked and editable", cbRank[2]:GetChecked() and cbRank[2]:IsEnabled())
+cbRank[3]:SetChecked(true); cbRank[3]:Click()
+check("ticking a rank makes it an officer rank", VM:IsOfficerRank(3))
+cbRank[3]:SetChecked(false); cbRank[3]:Click()
+check("unticking removes it again", not VM:IsOfficerRank(3) and VM:IsOfficerRank(2))
+-- Readable permissions: the checkbox follows Guild Control and is locked
+_G.GuildControlSetRank = function(order) _G.__selRank = order end
+_G.GuildControlGetRankFlags = function() local f = rankFlags[_G.__selRank] or { true, true, false } return unpack(f) end
+rankFlags[3] = { true, true, true }
+VM.UI:RefreshSettings()
+check("readable permissions lock the checkbox", not cbRank[2]:IsEnabled())
+_G.GuildControlSetRank, _G.GuildControlGetRankFlags = nil, nil
+VM:SetOfficerRank(2, true)
 
 -- 6) Officer's own request is debt; Pay now records the payment and deposits it
 VM.SELF_DEBT_SINCE = 0
