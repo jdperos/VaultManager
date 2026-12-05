@@ -15,7 +15,7 @@ local function oldOut(id, daysAgo, source, count)
         updatedAt = time() - daysAgo * 86400, source = source, priceMode = "DIRECT" }
 end
 local function deposit(count)
-    table.insert(M.bank.log[1], 1, { type = "deposit", name = "Mango", link = link, count = count })
+    table.insert(M.bank.log[1], { type = "deposit", name = "Mango", link = link, count = count })
     VM.BankScanner:SchedulePostWithdrawScan(); M.advance(3)
 end
 local function depositTx(skip)

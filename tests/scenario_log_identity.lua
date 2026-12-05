@@ -18,8 +18,8 @@ local function count(pred)
 end
 local function belts(who) return count(function(tx) return tx.itemID == 19146 and tx.type == "OUT" and VM:CanonicalActor(tx.rawSender or tx.player) == who end) end
 local function goldIn(who) return count(function(tx) return tx.itemLink == "GOLD" and tx.type == "IN" and VM:CanonicalActor(tx.rawSender or tx.player) == who end) end
-local function withdrawLine(who, at) table.insert(M.bank.log[1], 1, { type = "withdraw", name = who, link = link, count = 20, at = at }) end
-local function depositGold(who, amount, at) table.insert(M.bank.moneylog, 1, { type = "deposit", name = who, amount = amount, at = at }) end
+local function withdrawLine(who, at) table.insert(M.bank.log[1], { type = "withdraw", name = who, link = link, count = 20, at = at }) end
+local function depositGold(who, amount, at) table.insert(M.bank.moneylog, { type = "deposit", name = who, amount = amount, at = at }) end
 local function scan() VM.BankScanner:ScanLogs(); VM.BankScanner:ScanMoneyLogs() end
 
 -- 1) Four identical withdrawals within a minute are four transactions, and stay four on later scans

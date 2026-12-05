@@ -1253,7 +1253,8 @@ function BankLog:LineId(anchor, stream, pos)
 end
 
 -- Client-independent identity of a log line: kind, the name as the log shows it, item and count.
--- Item lines: kind D(eposit) W(ithdraw) V (move) O(ther); gold lines: D W R(epair) B(uy tab) O.
+-- Item lines: kind D(eposit) W(ithdraw) V (move) O(ther); gold lines: D W R(epair) B(uy tab)
+-- F (withdraw for tab) O.
 function BankLog:ItemKey(kind, name, itemID, itemName, count)
     local item = ((tonumber(itemID) or 0) > 0) and tostring(itemID) or ("n:" .. tostring(itemName or "?"):lower())
     return string.format("%s|%s|%s|%d", kind, VM:NormalizeName(name or ""), item, tonumber(count) or 0)
@@ -1274,8 +1275,8 @@ local function Movement(k)
     if not kind then return nil, 0 end
     if item == "GOLD" then
         if kind == "D" then return item, n end
-        if kind == "W" or kind == "R" or kind == "B" then return item, -n end
-        return item, 0
+        if kind == "W" or kind == "R" or kind == "F" then return item, -n end
+        return item, 0   -- B (tab bought: its gold left the bank on the "F" line, if from the bank) and others
     end
     if kind == "D" then return item, n end
     if kind == "W" then return item, -n end
@@ -1831,7 +1832,18 @@ function BankLog:AddMissing(key, amount, member)
     local anchor = VM:GetInstallId()
     local pos = s.addSeq
     local id = self:LineId(anchor, "ADD", pos)
+    -- The missing line happened before everything the log still shows: date the entry just before
+    -- the oldest recorded line, so it never looks like a return of a later withdrawal
     local now = ServerNow()
+    for stream, segs in pairs(s.streams) do
+        if (key == "GOLD") == (stream == "M") and stream ~= "ADD" then
+            for _, seg in pairs(segs) do
+                for _, rec in pairs(seg.lines) do
+                    if rec.t and rec.t - 60 < now then now = rec.t - 60 end
+                end
+            end
+        end
+    end
     local note = "Added from the bank check"
     local tx
     if key == "GOLD" then
@@ -1863,6 +1875,8 @@ function BankLog:AddMissing(key, amount, member)
     end
     if not tx then return nil end
     tx.note = note
+    tx.timestamp = now
+    tx.noAutoPair = true   -- a catch-up entry, not a return of anything (synced as state flag 3)
     VM.Comms:BroadcastTransaction(tx)
     local kind = (amount > 0) and "D" or "W"
     local k = (key == "GOLD") and self:MoneyKey(kind, who, math.abs(amount))
@@ -1894,6 +1908,27 @@ end
 --------------------------------------------------------------------------------
 -- Booking one new log line
 --------------------------------------------------------------------------------
+local function AgeSeconds(year, month, day, hour)
+    if year == nil and month == nil and day == nil and hour == nil then return nil end
+    return (tonumber(year) or 0) * 31536000 + (tonumber(month) or 0) * 2592000
+        + (tonumber(day) or 0) * 86400 + (tonumber(hour) or 0) * 3600
+end
+
+-- The game lists log lines oldest first (index 1 = oldest, the last index = the newest line).
+-- Should a client ever list them the other way round, the lines' ages show it. Returns the indices
+-- oldest first.
+local function OldestFirst(n, ageOf)
+    local order = {}
+    local firstAge = (n > 1) and ageOf(1) or nil
+    local lastAge = (n > 1) and ageOf(n) or nil
+    if firstAge and lastAge and firstAge < lastAge then
+        for i = n, 1, -1 do order[#order + 1] = i end
+    else
+        for i = 1, n do order[#order + 1] = i end
+    end
+    return order
+end
+
 local function TimeFromAge(now, numTx, i, year, month, day, hour)
     if year ~= nil or month ~= nil or day ~= nil or hour ~= nil then
         local ageSec = (tonumber(year) or 0) * 31536000
@@ -2036,7 +2071,11 @@ function Scanner:ScanLogs()
         local snap = {}
 
         -- Oldest to newest, every line (moves included: the mirror needs the whole sequence)
-        for i = numTx, 1, -1 do
+        local order = OldestFirst(numTx, function(j)
+            local r = { GB_API.GetTransaction(tab, j) }
+            return AgeSeconds(r[7], r[8], r[9], r[10])
+        end)
+        for _, i in ipairs(order) do
             local txType, name, itemLink, count, tab1, tab2, year, month, day, hour = GB_API.GetTransaction(tab, i)
             if name and name:find("%[") and not (itemLink and itemLink:find("%[")) then
                 local temp = name
@@ -2138,7 +2177,11 @@ function Scanner:ScanMoneyLogs()
     local isOfficer = VM:IsOfficer()
     local officerGoldPool = BuildAccountedOfficerGoldPool(now)
 
-    for i = numMoneyTx, 1, -1 do
+    local order = OldestFirst(numMoneyTx, function(j)
+        local r = { GB_API.GetMoneyTransaction(j) }
+        return AgeSeconds(r[4], r[5], r[6], r[7])
+    end)
+    for _, i in ipairs(order) do
         local txType, name, amount, year, month, day, hour = GB_API.GetMoneyTransaction(i)
         local typeStr = tostring(txType or ""):lower()
         local copper = tonumber(amount) or 0
@@ -2148,7 +2191,10 @@ function Scanner:ScanMoneyLogs()
         local isRepair = typeStr:find("repair") ~= nil
         local isDeposit = (not isTabBuy and not isRepair) and (typeStr:find("deposit") or typeStr == "1") and true or false
         local isWithdraw = (not isTabBuy and not isRepair) and (typeStr:find("withdraw") or typeStr == "2") and true or false
-        local kind = (isTabBuy and "B") or (isRepair and "R") or (isDeposit and "D") or (isWithdraw and "W") or "O"
+        -- A tab bought with the bank's gold logs both "withdrawForTab" (the gold leaving the bank: F)
+        -- and "buyTab" (the purchase itself: B, no movement of the bank's gold)
+        local kind = (typeStr:find("fortab") and "F") or (isTabBuy and "B") or (isRepair and "R")
+            or (isDeposit and "D") or (isWithdraw and "W") or "O"
         local line = { k = BankLog:MoneyKey(kind, name, copper), t = computedTimestamp }
 
         if copper > 0 and (isDeposit or isWithdraw or isTabBuy) then

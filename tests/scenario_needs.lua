@@ -41,7 +41,7 @@ M.playerRank = 1; M.playerName = "Thallock"
 check("officer sees an offer to approve", Needs:GetOfficerActionCount() == 1)
 Needs:ApproveOffer(offer.id)
 check("approved with locked price", offer.status == "APPROVED" and offer.unitPrice == 20000)
-table.insert(M.bank.log[1], 1, { type = "deposit", name = "Mango", link = M.items[14047].link, count = 14 })
+table.insert(M.bank.log[1], { type = "deposit", name = "Mango", link = M.items[14047].link, count = 14 })
 M.bank.tabs[1][4] = { id = 14047, count = 14 }
 VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
 check("deposit matched, payout due (50% of 14 x 2g = 14g)", offer.status == "DELIVERED" and offer.delivered == 14 and offer.payout == 140000)
@@ -62,7 +62,7 @@ local guild for _, gg in pairs(groups) do if gg.mainName == "GUILD" then guild =
 check("payout is not a guild expense", not guild or (guild.totalOutValue or 0) == 0)
 
 -- 5) The officer's gold withdrawal for the payout is not booked again from the money log
-table.insert(M.bank.moneylog, 1, { type = "withdraw", name = "Thallock Dotcom", amount = 140000 })
+table.insert(M.bank.moneylog, { type = "withdraw", name = "Thallock Dotcom", amount = 140000 })
 VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
 local dup = 0 for _, tx in pairs(VM.db.ledger) do if tx.source == "BANK_MONEY_LOG" and tx.unitPriceAtTime == 140000 and not tx.deleted then dup = dup + 1 end end
 check("money log line matched to the payout", dup == 0)
@@ -74,7 +74,7 @@ M.bags[0][2] = { id = 19146, count = 1 }
 Needs:ScanOwnInventory(false)
 local o2 = Needs:CreateOffer(don.id, 1)
 M.playerRank = 1; M.playerName = "Thallock"
-table.insert(M.bank.log[1], 1, { type = "deposit", name = "Mango", link = M.items[19146].link, count = 1 })
+table.insert(M.bank.log[1], { type = "deposit", name = "Mango", link = M.items[19146].link, count = 1 })
 VM.BankScanner:SchedulePostWithdrawScan(); M.advance(6)
 check("donation offer done on deposit", o2.status == "DONE" and o2.payout == 0)
 check("donation need filled", Needs:GetState(don) == "FILLED")

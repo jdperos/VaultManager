@@ -19,7 +19,7 @@ local function delivered(id, paid)
     if paid > 0 then VM.Ledger:RecordPayment("Mango Tidecaller", paid, me, "TRADE", nil, id) end
 end
 local function returnItem()
-    table.insert(M.bank.log[1], 1, { type = "deposit", name = "Mango", link = link, count = 1 })
+    table.insert(M.bank.log[1], { type = "deposit", name = "Mango", link = link, count = 1 })
     VM.BankScanner:SchedulePostWithdrawScan(); M.advance(5)
 end
 

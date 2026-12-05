@@ -18,7 +18,7 @@ local ME = "Pruddlebuns Lomax"
 -- What the bank really holds, and a vault scan of it (as the scanner does before reading the logs)
 local trueInv, invScans = {}, 0
 local function put(kind, who, link, count)
-    table.insert(M.bank.log[1], 1, { type = kind, name = who, link = link, count = count, at = M.epoch })
+    table.insert(M.bank.log[1], { type = kind, name = who, link = link, count = count, at = M.epoch })
     local id = tonumber(link:match("item:(%d+)"))
     trueInv[id] = (trueInv[id] or 0) + ((kind == "deposit") and count or -count)
 end
@@ -28,9 +28,9 @@ local function vaultScan()
     for id, n in pairs(trueInv) do list[id] = { itemID = id, name = "Item " .. id, count = n } end
     VM.db.inventory = { lastScan = M.epoch + invScans, gold = 0, tabs = { [1] = { items = list } } }
 end
-local function putGold(kind, who, amount) table.insert(M.bank.moneylog, 1, { type = kind, name = who, amount = amount, at = M.epoch }) end
--- The game keeps only the newest lines
-local function cap(n) while #M.bank.log[1] > n do table.remove(M.bank.log[1]) end end
+local function putGold(kind, who, amount) table.insert(M.bank.moneylog, { type = kind, name = who, amount = amount, at = M.epoch }) end
+-- The game lists the log oldest first and keeps only the newest lines
+local function cap(n) while #M.bank.log[1] > n do table.remove(M.bank.log[1], 1) end end
 local function scan() VM.BankScanner:ScanLogs(); VM.BankScanner:ScanMoneyLogs() end
 local function live(pred) local n = 0 for _, tx in pairs(VM.db.ledger) do if not tx.deleted and pred(tx) then n = n + 1 end end return n end
 local function items(id, typ) return live(function(tx) return tx.itemID == id and tx.type == typ end) end
@@ -239,4 +239,76 @@ for i = 1, 30 do put("deposit", "Raidboss Lead", WOOL, i) end
 cap(25)
 scan()
 check("after a gap, the visible new lines are recorded", items(2592, "IN") == 25 and items(10978, "IN") == 5)
+
+-- 10) Your log after the guild reset, exactly as the game lists it (oldest first), then one more deposit
+freshClient()
+M.bank.log[1] = {}; M.bank.moneylog = {}
+local base = M.epoch
+local function at(minutesAgo) return base - minutesAgo * 60 end
+local function addAt(kind, link, count, ago) table.insert(M.bank.log[1], { type = kind, name = ME, link = link, count = count, at = at(ago) }) end
+local LINEN = "|cffffffff|Hitem:2589::::::::60:::::|h[Linen Cloth]|h|r"
+addAt("deposit", WOOL, 20, 128)
+for i = 1, 3 do addAt("deposit", LINEN, 20, 127) end
+addAt("deposit", SHARD, 2, 126)          -- (other mats, one line each)
+addAt("deposit", LME, 5, 126)
+for i = 1, 4 do addAt("withdraw", SILK, 20, 77) end
+addAt("deposit", BOLT, 20, 74)
+addAt("deposit", SILK, 20, 22)           -- Goom's
+addAt("withdraw", SILK, 20, 21)
+addAt("deposit", SILK, 20, 20)
+table.insert(M.bank.moneylog, { type = "deposit", name = "Amout Ofmana", amount = 1, at = base - 2 * DAY })
+table.insert(M.bank.moneylog, { type = "deposit", name = ME, amount = 1000000, at = at(160) })
+table.insert(M.bank.moneylog, { type = "withdrawForTab", name = ME, amount = 1000000, at = at(160) })
+table.insert(M.bank.moneylog, { type = "buyTab", name = ME, amount = 1000000, at = at(160) })
+_G.GetGuildBankMoney = function() return 1 end
+scan()
+check("real order: silk 2 in / 5 out, linen 3, wool 1, bolt 1",
+    items(4306, "IN") == 2 and items(4306, "OUT") == 5 and items(2589, "IN") == 3 and items(2592, "IN") == 1 and items(4339, "IN") == 1)
+local firstIds = {} for id in pairs(VM.db.ledger) do firstIds[id] = true end
+M.epoch = M.epoch + 300
+put("deposit", ME, SILK, 20)
+scan()
+check("real order: the next deposit is recorded", items(4306, "IN") == 3)
+M.epoch = M.epoch + 2 * HOUR
+scan()
+check("real order: later rescans add nothing", items(4306, "IN") == 3 and items(4306, "OUT") == 5)
+VM.db.inventory = { lastScan = M.epoch, gold = 1, tabs = { [1] = { items = {
+    [4306] = { itemID = 4306, name = "Silk Cloth", count = 100 },
+    [4339] = { itemID = 4339, name = "Bolt of Silk Cloth", count = 20 },
+    [2592] = { itemID = 2592, name = "Wool Cloth", count = 40 },
+    [2589] = { itemID = 2589, name = "Linen Cloth", count = 60 },
+    [10978] = { itemID = 10978, name = "Small Glimmering Shard", count = 2 },
+    [10938] = { itemID = 10938, name = "Lesser Magic Essence", count = 5 },
+} } } }
+chk = VM.BankLog:GetBankCheck()
+byName = {} for _, r in ipairs(chk and chk.rows or {}) do byName[r.name] = r.diff end
+check("bank check: 7 silk and 1 wool deposit missing, gold adds up (tab purchase counted once)",
+    chk and byName["Silk Cloth"] == 140 and byName["Wool Cloth"] == 20 and #chk.rows == 2 and chk.goldDiff == 0)
+VM.BankLog:AddMissing("4306", 140, ME)
+local added
+for _, tx in pairs(VM.db.ledger) do if tx.note == "Added from the bank check" then added = tx end end
+VM.Ledger:AutoPairReturns()
+local paired = 0 for _, tx in pairs(VM.db.ledger) do if tx.voided and tx.itemID == 4306 and tx.note == "Added from the bank check" then paired = paired + 1 end end
+check("added deposit is dated before the visible log and never auto-paired",
+    added and added.timestamp < at(120) and added.noAutoPair and paired == 0)   -- oldest line is recorded at its whole-hour age
+
+-- 11) A client that lists the log newest first is recognised from the lines' ages
+freshClient()
+M.bank.log[1] = {}; M.bank.moneylog = {}
+local realGet = _G.GetGuildBankTransaction
+_G.GetGuildBankTransaction = function(t, i) return realGet(t, #M.bank.log[t] - i + 1) end
+addAt("deposit", WOOL, 20, 200)
+addAt("deposit", SILK, 20, 100)
+addAt("deposit", SILK, 20, 5)
+scan()
+local woolT, silkTs = nil, {}
+for _, tx in pairs(VM.db.ledger) do
+    if tx.itemID == 2592 then woolT = tx.timestamp end
+    if tx.itemID == 4306 then silkTs[#silkTs + 1] = tx.timestamp end
+end
+M.epoch = M.epoch + 60
+put("deposit", ME, SILK, 20)
+scan()
+_G.GetGuildBankTransaction = realGet
+check("newest-first listing: lines recorded and the next one found", woolT and #silkTs == 2 and items(4306, "IN") == 3)
 M.dumpErrors("final")

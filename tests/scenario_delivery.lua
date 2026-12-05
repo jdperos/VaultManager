@@ -121,9 +121,9 @@ M.offlineNames = {}
 
 -- 11) Quick return auto-pair: Mango withdraws 20 runecloth directly and puts it back
 M.logName = "Mango"
-table.insert(M.bank.log[1], 1, { type = "withdraw", name = "Mango", link = M.items[14047].link, count = 20 })
+table.insert(M.bank.log[1], { type = "withdraw", name = "Mango", link = M.items[14047].link, count = 20 })
 VM.BankScanner:SchedulePostWithdrawScan(); M.advance(3)
-table.insert(M.bank.log[1], 1, { type = "deposit", name = "Mango", link = M.items[14047].link, count = 20 })
+table.insert(M.bank.log[1], { type = "deposit", name = "Mango", link = M.items[14047].link, count = 20 })
 VM.BankScanner:SchedulePostWithdrawScan(); M.advance(3)
 local outV, inV = false, false
 for _, tx in pairs(VM.db.ledger) do
@@ -139,7 +139,7 @@ M.logName = "Thallock Dotcom"
 M.items[2589] = { name = "Linen Cloth", link = "|cffffffff|Hitem:2589::::::::60:::::|h[Linen Cloth]|h|r", stack = 20, type = "Trade Goods", sell = 10 }
 recv("REQ|R6|Mango|2589|7|1|PENDING|1764299005|1764299005|||1|PERCENT|50|Linen Cloth||0|0|1|0||||0|", "Mango")
 VM.Fulfillment:ApproveRequest("R6")
-table.insert(M.bank.log[1], 1, { type = "withdraw", name = "Thallock Dotcom", link = M.items[2589].link, count = 7 })
+table.insert(M.bank.log[1], { type = "withdraw", name = "Thallock Dotcom", link = M.items[2589].link, count = 7 })
 VM.BankScanner:SchedulePostWithdrawScan(); M.advance(3)
 local dir for _, tx in pairs(VM.db.ledger) do if tx.source == "BANK_LOG" and tx.type == "OUT" and tx.itemID == 2589 and not tx.deleted then dir = tx end end
 check("manual withdrawal first booked on officer", dir ~= nil)
