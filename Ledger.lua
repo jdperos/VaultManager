@@ -1395,7 +1395,16 @@ function Ledger:GetAggregatedByMain(useHistorical, periodFilter, priceMode)
 
     local sorted = {}
     for _, grp in pairs(groups) do
-        table.sort(grp.transactions, function(a, b) return (a.timestamp or 0) > (b.timestamp or 0) end)
+        -- Newest first. Entries of bank log lines often share a time (the log only gives whole hours):
+        -- those keep the log's own order (position in the line id), others a stable order by id.
+        table.sort(grp.transactions, function(a, b)
+            local ta, tb = a.timestamp or 0, b.timestamp or 0
+            if ta ~= tb then return ta > tb end
+            local sa, pa = tostring(a.id):match("^L%w+_(%u%w*)_(%-?%d+)$")
+            local sb, pb = tostring(b.id):match("^L%w+_(%u%w*)_(%-?%d+)$")
+            if sa and sb and sa == sb and pa ~= pb then return tonumber(pa) > tonumber(pb) end
+            return tostring(a.id) > tostring(b.id)
+        end)
         table.insert(sorted, grp)
     end
 
