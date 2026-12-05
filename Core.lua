@@ -561,12 +561,42 @@ function VM:NewLogTxId(prefix)
     return string.format("%s_%d_%d_i%s", prefix, time(), math.random(1000, 99999), self:GetInstallId())
 end
 
--- Which client recorded an entry: the installation from the id, else (older ids) the character.
--- One client never imports the same log line twice, so its identical entries are separate lines.
+local function InstallOf(tx)
+    return tx and type(tx.id) == "string" and tx.id:match("_i(%w%w%w%w)$") or nil
+end
+
+-- Did the same client record both entries? One client never imports the same log line twice, so
+-- its identical entries are separate lines. Same character = same client, unless both ids name
+-- different installations (the character's second computer). Entries from before installation ids
+-- existed carry none, so they always count as the character's own client.
+function VM:SameScanner(a, b)
+    if self:NormalizeName(a and a.officer or "") ~= self:NormalizeName(b and b.officer or "") then return false end
+    local ia, ib = InstallOf(a), InstallOf(b)
+    if ia and ib and ia ~= ib then return false end
+    return true
+end
+
+-- Key recording which client a merged copy came from: "N:<character>" plus "@<installation>" if known
 function VM:TxScannerKey(tx)
-    local inst = tx and type(tx.id) == "string" and tx.id:match("_i(%w%w%w%w)$")
-    if inst then return "I:" .. inst end
-    return "N:" .. self:NormalizeName(tx and tx.officer or "")
+    local inst = InstallOf(tx)
+    return "N:" .. self:NormalizeName(tx and tx.officer or "") .. (inst and ("@" .. inst) or "")
+end
+
+-- Has this entry already absorbed a copy from the client that recorded tx? (absorbed = set of keys)
+function VM:AbsorbedFrom(absorbed, tx)
+    if not absorbed then return false end
+    local name = self:NormalizeName(tx and tx.officer or "")
+    local inst = InstallOf(tx)
+    for key in pairs(absorbed) do
+        local kInst = key:match("^I:(%w+)$")   -- keys written by build bb70b4e
+        if kInst then
+            if inst == kInst then return true end
+        else
+            local kName, kI = key:match("^N:([^@]*)@?(%w*)$")
+            if kName == name and (kI == "" or not inst or kI == inst) then return true end
+        end
+    end
+    return false
 end
 
 function VM:GetPlayerName()
@@ -2287,6 +2317,38 @@ SlashCmdList["VAULTMANAGER"] = function(msg)
         end
         print("|cff00ccff[Vault Manager]|r Local cache reset. (Not broadcasted to guild).")
         if VM.UI then VM.UI:RefreshAll() end
+    elseif cmd == "deleted" then
+        -- List Ledger entries officers deleted recently, numbered for /vm restore
+        local hours = tonumber(args[2]) or 24
+        local list = VM.Ledger:GetRecentlyDeleted(hours)
+        VM.lastDeletedList = list
+        print(string.format("|cff00ccff[Vault Manager]|r %d Ledger entries deleted in the last %d hours:", #list, hours))
+        for i, tx in ipairs(list) do
+            local what
+            if tx.itemLink == "GOLD" or tx.itemID == 0 then
+                what = VM:FormatMoney((tx.unitPriceAtTime or 0) * (tx.count or 1))
+            else
+                what = string.format("%dx %s", tonumber(tx.count) or 1, tx.itemName or "?")
+            end
+            print(string.format("  |cffffff00%d.|r %s %s %s: %s |cff999999(deleted %s)|r", i,
+                date("%d/%m %H:%M", tx.timestamp or 0), tx.type or "?", tostring(tx.player), what,
+                date("%d/%m %H:%M", tx.updatedAt or 0)))
+        end
+        if #list > 0 then
+            print("  Type |cffffff00/vm restore <number>|r to bring an entry back for everyone.")
+        end
+    elseif cmd == "restore" then
+        local n = tonumber(args[2])
+        local tx = VM.lastDeletedList and n and VM.lastDeletedList[n]
+        if not VM:IsOfficer() then
+            print("|cff00ccff[Vault Manager]|r Only officers can restore Ledger entries.")
+        elseif not tx then
+            print("|cff00ccff[Vault Manager]|r Run |cffffff00/vm deleted|r first, then |cffffff00/vm restore <number>|r.")
+        elseif VM.Ledger:RestoreTransaction(tx.id) then
+            print(string.format("|cff00ccff[Vault Manager]|r Restored entry %d (%s %s).", n, tx.type or "?", tx.itemName or ""))
+        else
+            print("|cff00ccff[Vault Manager]|r That entry is no longer deleted.")
+        end
     elseif cmd == "resetguild" then
         -- Same two-step flow as Settings: typed confirmation, then Guild Master approval
         if VM.UI and VM.UI.ShowResetGuildConfirm then

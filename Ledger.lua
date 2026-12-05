@@ -984,6 +984,37 @@ function Ledger:DeleteTransaction(txID)
     if VM.UI then VM.UI:RefreshAll() end
 end
 
+-- Entries an officer deleted (synced tombstones, not this client's local duplicate hiding) within the
+-- last `hours`, newest deletion first
+function Ledger:GetRecentlyDeleted(hours)
+    local cutoff = time() - (tonumber(hours) or 24) * 3600
+    local list = {}
+    for _, tx in pairs(VM.db and VM.db.ledger or {}) do
+        if tx.deleted and not tx.dupOf and not tx.isDerived and tx.type ~= "SUMMARY" and (tx.updatedAt or 0) >= cutoff then
+            list[#list + 1] = tx
+        end
+    end
+    table.sort(list, function(a, b)
+        if (a.updatedAt or 0) ~= (b.updatedAt or 0) then return (a.updatedAt or 0) > (b.updatedAt or 0) end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    return list
+end
+
+-- Undo an officer's delete. The entry is sent with a newer update time, so it replaces the deletion
+-- on every client.
+function Ledger:RestoreTransaction(txID)
+    if not VM:IsOfficer() then return false end
+    local tx = VM.db.ledger[txID]
+    if not tx or not tx.deleted or tx.dupOf then return false end
+    tx.deleted = false
+    tx.updatedAt = time()
+    VM.Comms:BroadcastTransaction(tx)
+    if self.InvalidateRequestIndex then self:InvalidateRequestIndex() end
+    if VM.UI then VM.UI:RefreshAll() end
+    return true
+end
+
 --------------------------------------------------------------------------------
 -- Pair / Void Return: an item OUT and its matching return IN (same main, item and count)
 -- are both voided, so they net to 0g regardless of AH price drift or discounted pricing.
@@ -1681,7 +1712,7 @@ function Ledger:CleanupDuplicates()
                 if not entry.tx.deleted then
                     for _, k in ipairs(kept) do
                         local gap = math.abs((entry.tx.timestamp or 0) - (k.tx.timestamp or 0))
-                        if k.scanner ~= entryScanner and not k.absorbed[entryScanner]
+                        if not VM:SameScanner(k.tx, entry.tx) and not VM:AbsorbedFrom(k.absorbed, entry.tx)
                             and gap <= VM:LogCopyTolerance(entry.tx, k.tx) and (not bestGap or gap < bestGap) then
                             dupOf, bestGap = k, gap
                         end
@@ -1697,7 +1728,7 @@ function Ledger:CleanupDuplicates()
                     -- Start from the copies sync already merged into this entry (Comms TX handler)
                     local absorbed = {}
                     for k, v in pairs(entry.tx.absorbed or {}) do absorbed[k] = v end
-                    table.insert(kept, { id = entry.id, tx = entry.tx, absorbed = absorbed, scanner = entryScanner })
+                    table.insert(kept, { id = entry.id, tx = entry.tx, absorbed = absorbed })
                 end
             end
         end

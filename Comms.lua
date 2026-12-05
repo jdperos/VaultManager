@@ -1416,8 +1416,8 @@ function Comms:OnMessageReceived(msg, sender)
             for _, exTx in pairs(VM.db.ledger) do
                 if not exTx.dupOf and not PROTECTED_TX_SOURCES[exTx.source or ""]
                     and VM:NormalizeAction(exTx.type) == txAction
-                    and not (exTx.absorbed and exTx.absorbed[txScanner])
-                    and VM:TxScannerKey(exTx) ~= txScanner
+                    and not VM:AbsorbedFrom(exTx.absorbed, tx)
+                    and not VM:SameScanner(exTx, tx)
                     and VM:GetTxMatchKey(exTx) == txKey then
                     local gap = math.abs((exTx.timestamp or 0) - (tx.timestamp or 0))
                     if gap <= VM:LogCopyTolerance(exTx, tx) and (not bestGap or gap < bestGap) then

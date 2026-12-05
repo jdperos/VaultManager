@@ -129,4 +129,48 @@ local copy = stored("OUT_FFA_6_2_icccc", "Thallock Dotcom", t4 + 30 * HOUR + 900
 copy.deleted, copy.dupOf = true, "OUT_FFA_6_1_iaaaa"
 VM.Ledger:CleanupDuplicates()
 check("copy of an officer-deleted line stays hidden", VM.db.ledger["OUT_FFA_6_2_icccc"].deleted and others() == 2)
+-- 7) Entries from before installation ids and new ones by the same character are one client:
+--    four withdrawals before the update and four new ones within the hour are eight transactions
+local function mine(id, t) local tx = peerTx(id, "Thallock Dotcom", t); tx.itemID = 19148; tx.itemName = "Third Belt"; tx.itemLink = "item:19148"; tx.player, tx.rawSender = "Thallock Dotcom", "Thallock Dotcom"; VM.db.ledger[id] = tx end
+local function thirds() return count(function(tx) return tx.itemID == 19148 end) end
+local t5 = M.epoch - 3 * HOUR
+for i = 1, 4 do mine(string.format("OUT_FFA_7_%d_%d", i, 1000 + i), t5 + i) end
+for i = 1, 4 do mine(string.format("OUT_FFA_8_%d_%d_i%s", i, 2000 + i, VM:GetInstallId()), t5 + 55 * 60 + i) end
+VM.Ledger:CleanupDuplicates()
+check("old-id and new-id entries of one character are not merged", thirds() == 8)
+-- ...also when they arrive by sync from another officer
+for i = 1, 4 do VM.db.ledger[string.format("OUT_FFA_8_%d_%d_i%s", i, 2000 + i, VM:GetInstallId())] = nil end
+local function fourth(tx) tx.itemID = 19149; tx.itemName = "Fourth Belt"; tx.itemLink = "item:19149"; return tx end
+local function fourths() return count(function(tx) return tx.itemID == 19149 end) end
+local newOnes, legacyPeer = {}, {}
+for i = 1, 4 do newOnes[i] = fourth(peerTx(string.format("OUT_FFA_9_%d_%d_iqqqq", i, 3000 + i), "Raidboss Lead", t5 + 55 * 60 + i)) end
+for i = 1, 4 do legacyPeer[i] = fourth(peerTx(string.format("OUT_FFA_10_%d_%d", i, 4000 + i), "Raidboss Lead", t5 + i)) end
+for _, p in ipairs(payloads(legacyPeer)) do recv(p, "Raidboss Lead") end
+for _, p in ipairs(payloads(newOnes)) do recv(p, "Raidboss Lead") end
+check("peer's old-id and new-id entries of one character are not merged", fourths() == 8)
+
+-- 8) Undo an officer's delete with /vm deleted + /vm restore; the restore wins on other clients
+local victim = fourth(peerTx("OUT_FFA_11_1_1", "Thallock Dotcom", M.epoch - HOUR))
+victim.itemID = 19150; victim.itemName = "Fifth Belt"; victim.itemLink = "item:19150"
+VM.db.ledger[victim.id] = victim
+VM.Ledger:DeleteTransaction(victim.id)
+check("entry deleted", VM.db.ledger[victim.id].deleted)
+M.epoch = M.epoch + 60
+SlashCmdList["VAULTMANAGER"]("deleted 24")
+local listed = VM.lastDeletedList and VM.lastDeletedList[1]
+check("/vm deleted lists it first", listed ~= nil and listed.id == victim.id)
+SlashCmdList["VAULTMANAGER"]("restore 1")
+check("/vm restore brings it back", not VM.db.ledger[victim.id].deleted)
+-- On another client: a peer's delete arrives, then the peer's later restore
+local remote = fourth(peerTx("OUT_FFA_12_1_1", "Raidboss Lead", M.epoch - HOUR))
+remote.itemID = 19151; remote.itemName = "Sixth Belt"; remote.itemLink = "item:19151"
+local tomb = {}; for k, v in pairs(remote) do tomb[k] = v end
+tomb.deleted = true; tomb.updatedAt = M.epoch + 10
+local back = {}; for k, v in pairs(remote) do back[k] = v end
+back.deleted = false; back.updatedAt = M.epoch + 20
+for _, p in ipairs(payloads({ remote })) do recv(p, "Raidboss Lead") end
+for _, p in ipairs(payloads({ tomb })) do recv(p, "Raidboss Lead") end
+check("peer's delete applied", VM.db.ledger["OUT_FFA_12_1_1"].deleted)
+for _, p in ipairs(payloads({ back })) do recv(p, "Raidboss Lead") end
+check("peer's restore applied", not VM.db.ledger["OUT_FFA_12_1_1"].deleted)
 M.dumpErrors("final")
