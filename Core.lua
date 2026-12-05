@@ -4,7 +4,7 @@ _G.VaultManager = VM
 VM.PREFIX = "VMGR_V1"
 VM.VERSION = 9
 -- Development build marker: set to e.g. "1.6.0-dev.1 (date)" while testing, nil for releases
-VM.BUILD = "1.6.2-jdp.7 (2026-12-05)"
+VM.BUILD = "1.6.2-jdp.8 (2026-12-05)"
 VM.OFFICER_MAX_RANK_INDEX = 1
 -- Admin ranks (by index, never by name): 0 = Guild Master, 1 = the guild's built-in officer rank.
 -- Only admin ranks may change Vault Manager configuration (officer ranks, tab rules, guild reset).
@@ -2510,12 +2510,21 @@ initFrame:SetScript("OnEvent", function(_, event, arg1)
         end
 
         VM:SwitchGuildContext("PLAYER_LOGIN")
+        -- Bank log numberings that could not be lined up before (e.g. a line first read without the
+        -- player's name) are merged now; peers learn the result through the normal sync
+        if VM.BankLog and VM.BankLog.ReconcileAll and VM.db then
+            pcall(function() VM.BankLog:ReconcileAll(true) end)
+        end
         if VM.Ledger and VM.Ledger.CleanupDuplicates then
             VM.Ledger:CleanupDuplicates()
         end
         -- Officers: book a tab purchase only once (also cleans up older double entries)
         if C_Timer and C_Timer.After then
             C_Timer.After(20, function()
+                -- Again once the guild's data is surely loaded (idempotent)
+                if VM.db and VM.BankLog and VM.BankLog.ReconcileAll then
+                    pcall(function() VM.BankLog:ReconcileAll(true) end)
+                end
                 if VM.db and VM.Ledger and VM.Ledger.MergeTabPurchaseDuplicates then
                     pcall(function() VM.Ledger:MergeTabPurchaseDuplicates() end)
                 end

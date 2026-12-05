@@ -1269,6 +1269,43 @@ local function ParseKey(k)
     return kind, name, item, tonumber(n) or 0
 end
 
+-- The game sometimes lists a line before it knows the player's name (the log and the mail show
+-- "Unknown"; the API returns no name) or the item (no link). Read again later, the same line has
+-- the name: it is the same line, not a new one.
+local function IsUnknownName(name)
+    if name == nil or name == "" then return true end
+    local l = name:lower()
+    if l == "unknown" or l == "unattributed" then return true end
+    return (UNKNOWNOBJECT ~= nil and name == UNKNOWNOBJECT) or (UNKNOWN ~= nil and name == UNKNOWN)
+end
+
+local function IsUnknownItem(item)
+    return item == nil or item == "" or item == "0" or item == "n:" or item == "n:?" or item == "n:unknown item"
+end
+
+-- Two reads of one line: the same key, or the same kind, item and count where one read lacked the
+-- name or the item
+local function KeysMatch(a, b)
+    if a == b then return true end
+    local ka, na, ia, ca = ParseKey(a)
+    local kb, nb, ib, cb = ParseKey(b)
+    if not ka or ka ~= kb or ca ~= cb then return false end
+    if (ia == "GOLD") ~= (ib == "GOLD") then return false end
+    if na ~= nb and not (IsUnknownName(na) or IsUnknownName(nb)) then return false end
+    if ia ~= ib and not (IsUnknownItem(ia) or IsUnknownItem(ib)) then return false end
+    return true
+end
+
+-- Key a with whatever b knows that a did not
+local function MergeKeys(a, b)
+    local ka, na, ia, ca = ParseKey(a)
+    local _, nb, ib = ParseKey(b)
+    if not ka then return a end
+    local name = (IsUnknownName(na) and not IsUnknownName(nb)) and nb or na
+    local item = (IsUnknownItem(ia) and not IsUnknownItem(ib)) and ib or ia
+    return string.format("%s|%s|%s|%d", ka, name, item, ca)
+end
+
 -- Signed effect of a line on the bank's contents (item key or "GOLD", amount)
 local function Movement(k)
     local kind, _, item, n = ParseKey(k)
@@ -1349,27 +1386,29 @@ end
 -- 1. the fewest lines older than anything known (the log only grows at the new end, and the mirror
 --    recorded everything that was visible),
 -- 2. the new lines that explain the change in the bank's contents since the last scan (residual),
--- 3. the fewest new lines.
+-- 3. the fewest new lines,
+-- 4. the fewest lines matched only because one read lacked a name or item.
 -- Returns the position, its overlap and the movement of its new lines.
 function BankLog:AlignSnapshot(seg, snap, now, residual)
     local n = #snap
     if n == 0 or not seg.head then return nil end
     local best = nil
     for o = seg.head, seg.lo - n + 1, -1 do
-        local ov, ok = 0, true
+        local ov, fuzzy, ok = 0, 0, true
         for i = 1, n do
             local rec = seg.lines[o + i - 1]
             if rec then
-                if rec.k ~= snap[i].k or not TimesMatch(rec.t, snap[i].t, now) then
+                if not KeysMatch(rec.k, snap[i].k) or not TimesMatch(rec.t, snap[i].t, now) then
                     ok = false
                     break
                 end
                 ov = ov + 1
+                if rec.k ~= snap[i].k then fuzzy = fuzzy + 1 end
             end
         end
         if ok and ov > 0 then
             local cand = {
-                o = o, ov = ov,
+                o = o, ov = ov, fuzzy = fuzzy,
                 below = math.max(0, seg.lo - o),
                 new = math.max(0, o + n - 1 - seg.head),
             }
@@ -1378,7 +1417,8 @@ function BankLog:AlignSnapshot(seg, snap, now, residual)
             if not best
                 or cand.below < best.below
                 or (cand.below == best.below and (cand.miss < best.miss
-                    or (cand.miss == best.miss and cand.new < best.new))) then
+                    or (cand.miss == best.miss and (cand.new < best.new
+                        or (cand.new == best.new and cand.fuzzy < best.fuzzy))))) then
                 best = cand
             end
         end
@@ -1440,6 +1480,9 @@ function BankLog:Ingest(stream, snap, now, isCovered, residual)
             self:CountLine(rec, 1)
             self:Touch(rec, stream)
             table.insert(recorded, { stream = stream, anchor = anchor, pos = pos, rec = rec })
+        elseif seg.lines[pos].k ~= line.k then
+            -- A line recorded without the name (or item) now shows it
+            self:UpgradeLine(stream, anchor, pos, seg.lines[pos], line.k)
         end
     end
     self:Prune(seg, now)
@@ -1513,14 +1556,18 @@ function BankLog:ReceiveLine(stream, anchor, pos, t, state, x, a, k)
     local rec = seg.lines[pos]
     if rec then
         if rec.k ~= k then
-            VM:LogDebug(string.format("BankLog: conflicting line %s/%s/%d ignored", stream, anchor, pos))
-            return
+            if not KeysMatch(rec.k, k) then
+                VM:LogDebug(string.format("BankLog: conflicting line %s/%s/%d ignored", stream, anchor, pos))
+                return
+            end
+            -- The sender read the name (or item) this client's read lacked, or the other way round
+            self:UpgradeLine(stream, anchor, pos, rec, k, true)
         end
         if x and x ~= "" and x ~= rec.x then
             if rec.x then
                 -- Two entries for one line: the id that sorts first stays (the winning numbering's,
                 -- whatever order the lines arrived in), the other is hidden
-                self:KeepFirstBooking(rec, x)
+                self:KeepFirstBooking(rec, x, true)
             elseif mapped then
                 -- The merged-into numbering accounted for the line without an entry: this copy is hidden
                 self:MarkLineDuplicate(x, nil)
@@ -1536,7 +1583,7 @@ function BankLog:ReceiveLine(stream, anchor, pos, t, state, x, a, k)
         if stream ~= "ADD" then self:CountLine(rec, 1) end
     end
     self:Touch(rec, stream)
-    if stream ~= "ADD" then self:Reconcile(stream) end
+    if stream ~= "ADD" then self:Reconcile(stream, true) end
 end
 
 -- Offset d (segment L position p = segment W position p + d) at which two numberings of the same
@@ -1556,7 +1603,7 @@ function BankLog:AlignSegments(W, L, now)
         for p, rec in pairs(L.lines) do
             local w = (p >= lLo) and W.lines[p + d] or nil
             if w then
-                if w.k ~= rec.k or not TimesMatch(w.t, rec.t, now) then
+                if not KeysMatch(w.k, rec.k) or not TimesMatch(w.t, rec.t, now) then
                     ok = false
                     break
                 end
@@ -1605,11 +1652,21 @@ end
 
 -- rec already has entry rec.x; another entry x claims the same line. The id that sorts first stays
 -- (the smallest anchor's, the winning numbering), so every client keeps the same one.
-function BankLog:KeepFirstBooking(rec, x)
+function BankLog:KeepFirstBooking(rec, x, quiet)
     if not rec.x or not x or rec.x == x then return end
     local keep, drop = rec.x, x
     if x < rec.x then keep, drop = x, rec.x end
     rec.x = keep
+    -- The kept copy was booked without a name (read before the game knew it): it takes the
+    -- other copy's attribution, including an officer's reassignment
+    local kt, dt = VM.db.ledger[keep], VM.db.ledger[drop]
+    if kt and dt and not dt.lineDup and kt.player == "UNATTRIBUTED"
+        and dt.player and dt.player ~= "" and dt.player ~= "UNATTRIBUTED" then
+        kt.player, kt.attributedTo, kt.guildCategory = dt.player, dt.attributedTo or dt.player, dt.guildCategory
+        if dt.rawSender and dt.rawSender ~= "" and dt.rawSender ~= "UNATTRIBUTED" then kt.rawSender = dt.rawSender end
+        kt.updatedAt = time()
+        if not quiet and VM.Comms then VM.Comms:BroadcastTransaction(kt) end
+    end
     self:MarkLineDuplicate(drop, keep)
     -- An entry hidden earlier as a copy of the one now dropped is not un-hidden: both copies of one
     -- line were never both meant to count
@@ -1626,7 +1683,94 @@ function BankLog:ApplyLineDup(tx)
     end
 end
 
-function BankLog:Reconcile(stream)
+-- A line recorded as key rec.k is read as k (same line, see KeysMatch): fill in what k knows, on the
+-- line and on its entry. quiet: the change came from a peer (it shares its own result), only update
+-- locally.
+function BankLog:UpgradeLine(stream, anchor, pos, rec, k, quiet)
+    local merged = MergeKeys(rec.k, k)
+    if merged == rec.k then return false end
+    local _, oldName, oldItem = ParseKey(rec.k)
+    local _, name, item = ParseKey(merged)
+    VM:LogDebug(string.format("BankLog: line %s/%s/%d now reads %s (was %s)", stream, anchor, pos, merged, tostring(rec.k)))
+    rec.k = merged
+    -- Re-shared with peers that are behind; the bank's contents are unaffected (same movement)
+    local s = self:Store()
+    rec.a = math.max(tonumber(rec.a) or 0, ServerNow())
+    if rec.a > s.maxAt then s.maxAt = rec.a end
+    if not quiet and VM.Comms and VM.Comms.BroadcastBankLine then
+        VM.Comms:BroadcastBankLine(stream, anchor, pos, rec)
+    end
+    local tx = rec.x and VM.db.ledger[rec.x]
+    if tx then
+        self:UpgradeEntry(tx, (name ~= oldName) and name or nil, (item ~= oldItem) and item or nil, quiet)
+    end
+    return true
+end
+
+-- Name and link of an item the bank holds (or held), else from the item cache
+local function ItemInfoFor(itemID)
+    local name, link = nil, nil
+    for _, tab in pairs((VM.db and VM.db.inventory and VM.db.inventory.tabs) or {}) do
+        for _, it in pairs(tab.items or {}) do
+            if type(it) == "table" and tonumber(it.itemID) == itemID then
+                name, link = name or it.name, link or it.link or it.itemLink
+            end
+        end
+    end
+    if GetItemInfo and not (name and link) then
+        local n, l = GetItemInfo(itemID)
+        name, link = name or n, link or l
+    end
+    return name, link
+end
+BankLog.ItemInfoFor = ItemInfoFor
+
+-- An entry booked from a line read without the name (UNATTRIBUTED) or the item ("Unknown Item")
+-- gets them. An officer's reassignment is kept; only the recorded log name changes then.
+function BankLog:UpgradeEntry(tx, name, item, quiet)
+    local changed = false
+    if name and not IsUnknownName(name) then
+        local who = VM:CanonicalActor(name)
+        if who ~= "UNATTRIBUTED" then
+            if not tx.rawSender or tx.rawSender == "" or tx.rawSender == "UNATTRIBUTED" then
+                tx.rawSender = who
+                changed = true
+            end
+            if not tx.player or tx.player == "" or tx.player == "UNATTRIBUTED" then
+                tx.player, tx.attributedTo = who, who
+                changed = true
+            end
+        end
+    end
+    local id = tonumber(item)
+    if id and id > 0 and (tonumber(tx.itemID) or 0) <= 0 then
+        local n, l = ItemInfoFor(id)
+        tx.itemID = id
+        tx.itemName = n or tx.itemName
+        tx.itemLink = l or tx.itemLink
+        if (tonumber(tx.unitPriceAtTime) or 0) <= 0 then
+            tx.unitPriceAtTime = VM:GetEffectiveLivePrice(id, tx.itemLink, 0)
+        end
+        changed = true
+    end
+    if changed then
+        tx.updatedAt = time()
+        if not quiet and VM.Comms then VM.Comms:BroadcastTransaction(tx) end
+        if VM.UI and VM.UI.RefreshAll then VM.UI:RefreshAll() end
+    end
+    return changed
+end
+
+-- Every stream (at login: numberings that could not be lined up before are merged now)
+function BankLog:ReconcileAll(quiet)
+    local s = self:Store()
+    if not s then return end
+    for stream in pairs(s.streams) do
+        if stream ~= "ADD" then self:Reconcile(stream, quiet) end
+    end
+end
+
+function BankLog:Reconcile(stream, quiet)
     local segs = self:Segments(stream)
     local anchors = {}
     for a in pairs(segs) do anchors[#anchors + 1] = a end
@@ -1649,10 +1793,11 @@ function BankLog:Reconcile(stream)
                             if w then
                                 self:CountLine(rec, -1)
                                 if rec.x and w.x then
-                                    if rec.x ~= w.x then self:KeepFirstBooking(w, rec.x) end
+                                    if rec.x ~= w.x then self:KeepFirstBooking(w, rec.x, quiet) end
                                 elseif rec.x then
                                     self:MarkLineDuplicate(rec.x, nil)
                                 end
+                                if w.k ~= rec.k then self:UpgradeLine(stream, wa, q, w, rec.k, quiet) end
                             else
                                 W.lines[q] = rec
                                 Extend(W, q)
@@ -1856,17 +2001,7 @@ function BankLog:AddMissing(key, amount, member)
         local itemID = tonumber(key) or 0
         local name, link = nil, nil
         -- The bank holds the item (or held it): its scanned name and link need no item cache
-        for _, tab in pairs((VM.db.inventory and VM.db.inventory.tabs) or {}) do
-            for _, it in pairs(tab.items or {}) do
-                if type(it) == "table" and tonumber(it.itemID) == itemID and itemID > 0 then
-                    name, link = name or it.name, link or it.link or it.itemLink
-                end
-            end
-        end
-        if itemID > 0 and GetItemInfo and not (name and link) then
-            local n, l = GetItemInfo(itemID)
-            name, link = name or n, link or l
-        end
+        if itemID > 0 then name, link = ItemInfoFor(itemID) end
         name = name or ItemDisplayName(key)
         link = link or ("[" .. tostring(name) .. "]")
         if amount > 0 then
@@ -2094,6 +2229,8 @@ function Scanner:ScanLogs()
                 name = itemLink
                 itemLink = temp
             end
+            -- Not known to the game yet ("Unknown"): booked unattributed, named once a later read shows it
+            if IsUnknownName(name) then name = nil end
             local typeStr = tostring(txType or ""):lower()
             local isDeposit = (typeStr:find("deposit") or typeStr == "1") and true or false
             local isRawWithdraw = (typeStr:find("withdraw") or typeStr == "2" or typeStr:find("take")) and true or false
@@ -2195,6 +2332,7 @@ function Scanner:ScanMoneyLogs()
     end)
     for _, i in ipairs(order) do
         local txType, name, amount, year, month, day, hour = GB_API.GetMoneyTransaction(i)
+        if IsUnknownName(name) then name = nil end
         local typeStr = tostring(txType or ""):lower()
         local copper = tonumber(amount) or 0
         local computedTimestamp = TimeFromAge(now, numMoneyTx, i, year, month, day, hour)

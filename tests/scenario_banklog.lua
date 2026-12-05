@@ -311,4 +311,120 @@ put("deposit", ME, SILK, 20)
 scan()
 _G.GetGuildBankTransaction = realGet
 check("newest-first listing: lines recorded and the next one found", woolT and #silkTs == 2 and items(4306, "IN") == 3)
+
+-- 12) A line first read before the game knew the player's name (log and mail show "Unknown"),
+--     read again with the name after a relog: the same line, one entry, named
+local BAG = "|cff1eff00|Hitem:14046::::::::60:::::|h[Runecloth Bag]|h|r"
+local GY = "Google Yahoo"
+local function bagOut(pred) return live(function(tx) return tx.itemID == 14046 and tx.type == "OUT" and (not pred or pred(tx)) end) end
+local function setup12()
+    captureSent(function() end)   -- earlier sections' messages still queued
+    freshClient()
+    M.bank.log[1] = {}; M.bank.moneylog = {}
+    for i = 1, 4 do put("deposit", ME, SILK, 20) end
+    put("deposit", ME, BAG, 1); put("deposit", ME, BAG, 1)
+    scan()
+    M.epoch = M.epoch + 3600
+    table.insert(M.bank.log[1], { type = "withdraw", name = nil, link = BAG, count = 1, at = M.epoch })
+end
+setup12()
+scan()
+check("unknown name: booked once, unattributed", bagOut() == 1 and bagOut(function(tx) return tx.player == "UNATTRIBUTED" end) == 1)
+M.epoch = M.epoch + 200
+M.bank.log[1][#M.bank.log[1]].name = GY
+scan()
+check("named on the next read: still one entry, now Google Yahoo's",
+    bagOut() == 1 and bagOut(function(tx) return tx.player == GY and tx.rawSender == GY end) == 1)
+check("one numbering, no new one started", (function() local n = 0 for _ in pairs(VM.db.bankLog.streams.T1) do n = n + 1 end return n end)() == 1)
+M.epoch = M.epoch + 2 * HOUR
+scan()
+check("later rescans add nothing", bagOut() == 1)
+
+-- Reassigned by an officer while still unattributed: the officer's choice stays
+setup12()
+scan()
+for id, tx in pairs(VM.db.ledger) do if tx.itemID == 14046 and tx.type == "OUT" then VM.Ledger:ReassignTransaction(id, "GUILD", "MEMBER") end end
+M.bank.log[1][#M.bank.log[1]].name = GY
+scan()
+check("reassigned entry: one entry, reassignment kept, log name filled in",
+    bagOut() == 1 and bagOut(function(tx) return tx.player == "GUILD" and tx.rawSender == GY end) == 1)
+
+-- The literal "Unknown" is treated the same as a missing name
+setup12()
+M.bank.log[1][#M.bank.log[1]].name = "Unknown"
+scan()
+check("\"Unknown\" is booked unattributed, not as a player named Unknown", bagOut(function(tx) return tx.player == "UNATTRIBUTED" end) == 1)
+M.bank.log[1][#M.bank.log[1]].name = GY
+scan()
+check("then named", bagOut() == 1 and bagOut(function(tx) return tx.player == GY end) == 1)
+
+-- Another client read the line with the name: its lines fill in the name here, no second entry
+setup12()
+local unknownMsgs = captureSent(function() scan() end)
+M.bank.log[1][#M.bank.log[1]].name = GY
+freshClient()
+replay(unknownMsgs, "Raidboss Lead")
+local namedMsgs = captureSent(function() scan() end)
+check("peer that learned the unknown read, then scanned the name: one entry, named",
+    bagOut() == 1 and bagOut(function(tx) return tx.player == GY end) == 1)
+freshClient()
+replay(unknownMsgs, "Raidboss Lead")
+replay(namedMsgs, "Kaiju Peer")
+check("third client receiving both reads: one entry, named", bagOut() == 1 and bagOut(function(tx) return tx.player == GY end) == 1)
+freshClient()
+replay(namedMsgs, "Kaiju Peer")
+replay(unknownMsgs, "Raidboss Lead")
+check("named read first, unknown read after: one entry, stays named", bagOut() == 1 and bagOut(function(tx) return tx.player == GY end) == 1)
+
+-- The state an earlier build left (it started a second numbering on the named read and booked the
+-- bag again): merged at login, one entry left, named
+setup12()
+scan()
+local firstNumbering = VM.db.bankLog.streams.T1
+VM.db.bankLog.streams.T1 = {}
+VM.db.bankLog.totals = { items = {}, gold = 0 }
+M.bank.log[1][#M.bank.log[1]].name = GY
+scan()
+for a, seg in pairs(firstNumbering) do VM.db.bankLog.streams.T1[a] = seg end
+for _, seg in pairs(firstNumbering) do for _, rec in pairs(seg.lines) do VM.BankLog:CountLine(rec, 1) end end
+check("(earlier build: two entries for the one bag)", bagOut() == 2)
+VM.BankLog:ReconcileAll(true)
+check("after the login merge: one entry, Google Yahoo's", bagOut() == 1 and bagOut(function(tx) return tx.player == GY and tx.rawSender == GY end) == 1)
+check("bank totals count the bag lines once", VM.db.bankLog.totals.items["14046"] == 1)
+
+-- An item the game did not know yet ("Unknown Item"), read later with its link
+freshClient()
+M.bank.log[1] = {}
+for i = 1, 3 do put("deposit", ME, SILK, 20) end
+table.insert(M.bank.log[1], { type = "deposit", name = GY, link = nil, count = 1, at = M.epoch })
+scan()
+check("unknown item booked once", live(function(tx) return tx.type == "IN" and (tonumber(tx.itemID) or 0) == 0 end) == 1)
+M.bank.log[1][#M.bank.log[1]].link = BAG
+M.epoch = M.epoch + 60
+scan()
+check("then the item is filled in, no second entry",
+    live(function(tx) return tx.type == "IN" and (tonumber(tx.itemID) or 0) == 0 end) == 0
+    and live(function(tx) return tx.type == "IN" and tx.itemID == 14046 and tx.player == GY end) == 1)
+
+-- Gold the same way
+freshClient()
+M.bank.moneylog = {}
+putGold("deposit", ME, 5000)
+table.insert(M.bank.moneylog, { type = "deposit", name = nil, amount = 30000, at = M.epoch })
+scan()
+check("gold from an unknown name booked unattributed", live(function(tx) return tx.itemLink == "GOLD" and tx.player == "UNATTRIBUTED" end) == 1)
+M.bank.moneylog[#M.bank.moneylog].name = GY
+scan()
+check("then named, still one entry",
+    live(function(tx) return tx.itemLink == "GOLD" and tx.unitPriceAtTime == 30000 end) == 1
+    and live(function(tx) return tx.itemLink == "GOLD" and tx.player == GY end) == 1)
+
+-- Two different players' lines are never taken for one
+freshClient()
+M.bank.log[1] = {}
+put("withdraw", GY, BAG, 1)
+scan()
+M.bank.log[1][1].name = "Goom Balloon"
+scan()
+check("a different name is a different line", bagOut() == 2)
 M.dumpErrors("final")
