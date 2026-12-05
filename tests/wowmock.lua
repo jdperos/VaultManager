@@ -198,9 +198,18 @@ _G.GetGuildBankWithdrawMoney = function() return 450000 end
 _G.CanWithdrawGuildBankMoney = function() return true end
 _G.GetGuildBankTabCost = function() return 0 end
 _G.GetNumGuildBankTransactions = function(t) return #(M.bank.log[t] or {}) end
-_G.GetGuildBankTransaction = function(t, i) local e = M.bank.log[t][i]; return e.type, e.name, e.link, e.count, 1, 1, 0, 0, 0, 0 end
+-- Like the game, log lines report their age as whole years/months/days/hours ago (e.at = time written;
+-- lines without it report 0)
+function M.logAge(e)
+    local age = math.max(0, M.epoch - (e.at or M.epoch))
+    local y = math.floor(age / 31536000); age = age - y * 31536000
+    local mo = math.floor(age / 2592000); age = age - mo * 2592000
+    local d = math.floor(age / 86400); age = age - d * 86400
+    return y, mo, d, math.floor(age / 3600)
+end
+_G.GetGuildBankTransaction = function(t, i) local e = M.bank.log[t][i]; local y, mo, d, h = M.logAge(e); return e.type, e.name, e.link, e.count, 1, 1, y, mo, d, h end
 _G.GetNumGuildBankMoneyTransactions = function() return #M.bank.moneylog end
-_G.GetGuildBankMoneyTransaction = function(i) local e = M.bank.moneylog[i]; return e.type, e.name, e.amount, 0, 0, 0, 0 end
+_G.GetGuildBankMoneyTransaction = function(i) local e = M.bank.moneylog[i]; local y, mo, d, h = M.logAge(e); return e.type, e.name, e.amount, y, mo, d, h end
 _G.CloseGuildBankFrame = function() end
 M.logName = "Thallock Dotcom"
 _G.PickupGuildBankItem = function(t, s)
@@ -209,7 +218,7 @@ _G.PickupGuildBankItem = function(t, s)
         -- deposit
         local c = M.cursor; M.cursor = nil
         M.bank.tabs[t][s] = { id = c.id, count = c.count }
-        table.insert(M.bank.log[t], 1, { type = "deposit", name = M.logName, link = M.items[c.id].link, count = c.count })
+        table.insert(M.bank.log[t], 1, { type = "deposit", name = M.logName, link = M.items[c.id].link, count = c.count, at = M.epoch })
         M.queueEvent("GUILDBANKBAGSLOTS_CHANGED", 0.3)
         return
     end
@@ -235,7 +244,7 @@ local function bagPlace(bag, slot)
         M.pendingBag = pend
         -- The real server keeps the Guild Bank locked until it confirmed the move
         M.bank.busyUntil = M.now + (M.bank.lockMoves or 0)
-        table.insert(M.bank.log[t], 1, { type = "withdraw", name = M.logName, link = M.items[c.id].link, count = c.count })
+        table.insert(M.bank.log[t], 1, { type = "withdraw", name = M.logName, link = M.items[c.id].link, count = c.count, at = M.epoch })
         M.queueFn(function() M.bags[bag][slot] = { id = pend.id, count = pend.count }; M.fire("BAG_UPDATE", bag); M.fire("GUILDBANKBAGSLOTS_CHANGED") end, 0.3)
     end
 end
@@ -248,8 +257,8 @@ _G.GetContainerNumSlots = function(bag) return bag == 0 and M.bagSize or 0 end
 _G.GetContainerNumFreeSlots = function(bag) return 0, 0 end
 _G.GetContainerItemInfo = function(bag, slot) local it = M.bags[bag] and M.bags[bag][slot]; if it then return "icon", it.count, false, 2, false, false, M.items[it.id].link end end
 _G.GetMoney = function() return M.money end
-_G.WithdrawGuildBankMoney = function(a) if not M.bank.open then return end M.bank.money = M.bank.money - a; table.insert(M.bank.moneylog, 1, { type = "withdraw", name = M.logName, amount = a }); M.queueFn(function() M.money = M.money + a; M.fire("PLAYER_MONEY"); M.fire("GUILDBANK_UPDATE_MONEY") end, 0.3) end
-_G.DepositGuildBankMoney = function(a) if not M.bank.open then return end M.bank.money = M.bank.money + a; table.insert(M.bank.moneylog, 1, { type = "deposit", name = M.logName, amount = a }); M.queueFn(function() M.money = M.money - a; M.fire("PLAYER_MONEY"); M.fire("GUILDBANK_UPDATE_MONEY") end, 0.3) end
+_G.WithdrawGuildBankMoney = function(a) if not M.bank.open then return end M.bank.money = M.bank.money - a; table.insert(M.bank.moneylog, 1, { type = "withdraw", name = M.logName, amount = a, at = M.epoch }); M.queueFn(function() M.money = M.money + a; M.fire("PLAYER_MONEY"); M.fire("GUILDBANK_UPDATE_MONEY") end, 0.3) end
+_G.DepositGuildBankMoney = function(a) if not M.bank.open then return end M.bank.money = M.bank.money + a; table.insert(M.bank.moneylog, 1, { type = "deposit", name = M.logName, amount = a, at = M.epoch }); M.queueFn(function() M.money = M.money - a; M.fire("PLAYER_MONEY"); M.fire("GUILDBANK_UPDATE_MONEY") end, 0.3) end
 _G.GetItemCount = function() return 0 end
 _G.SendChatMessage = noop
 _G.PlaySound = noop

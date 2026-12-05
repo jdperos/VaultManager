@@ -766,7 +766,7 @@ function Ledger:RecordTransferDeposit(officerName, depositCopper, transferCopper
     local now = time()
     local actor = VM:NormalizeName(officerName)
     local tx = {
-        id = GenerateTxID("GOLD_TRF"),
+        id = VM:NewLogTxId("GOLD_TRF"),
         type = "IN",
         player = actor,
         rawSender = actor,
@@ -808,7 +808,7 @@ function Ledger:RecordDeposit(playerName, itemID, itemLink, count, source, custo
     local isMan = (source == "MANUAL")
     local normPlayer = (playerName == "UNATTRIBUTED") and "UNATTRIBUTED" or VM:NormalizeName(playerName)
     local tx = {
-        id = GenerateTxID("IN"),
+        id = VM:NewLogTxId("IN"),
         type = "IN",
         player = normPlayer,
         rawSender = normPlayer,
@@ -843,7 +843,7 @@ function Ledger:RecordGoldDeposit(playerName, copperAmount, source, rawSender, a
     local normRaw = (rawSender and rawSender ~= "") and VM:NormalizeName(rawSender) or VM:NormalizeName(playerName)
     local normCat = (normFinal == "GUILD") and self:NormalizeGuildCategory(guildCategory) or nil
     local tx = {
-        id = GenerateTxID("GOLD_IN"),
+        id = VM:NewLogTxId("GOLD_IN"),
         type = "IN",
         player = normFinal,
         rawSender = normRaw,
@@ -878,7 +878,7 @@ function Ledger:RecordGoldWithdrawal(playerName, copperAmount, source, customTim
     local normRaw = (rawSender and rawSender ~= "") and VM:NormalizeName(rawSender) or VM:NormalizeName(playerName)
     local normCat = (normFinal == "GUILD") and self:NormalizeGuildCategory(guildCategory) or nil
     local tx = {
-        id = GenerateTxID("GOLD_OUT"),
+        id = VM:NewLogTxId("GOLD_OUT"),
         type = "OUT",
         player = normFinal,
         rawSender = normRaw,
@@ -1634,21 +1634,35 @@ function Ledger:CleanupDuplicates()
         NEED_PAYOUT = true,
     }
 
+    -- Tombstones from this cleanup (dupOf) are local only and never synced. Re-check them under the
+    -- current rules, so entries an older, wider rule took for copies come back.
+    local restored = 0
+    for _, tx in pairs(VM.db.ledger) do
+        if tx and tx.dupOf and tx.deleted then
+            tx.deleted = false
+            tx.dupOf = nil
+            restored = restored + 1
+        end
+    end
+
+    -- Officer-deleted entries take part as anchors: a copy of a deleted line must stay hidden
     local groups = {}
     for id, tx in pairs(VM.db.ledger) do
-        if tx and tx.timestamp and not tx.deleted and not tx.voided and not tx.isManual and tx.type ~= "SUMMARY" and not protectedSources[tx.source or ""] then
+        if tx and tx.timestamp and not tx.voided and not tx.isManual and tx.type ~= "SUMMARY" and not protectedSources[tx.source or ""] then
             local groupKey = VM:GetTxMatchKey(tx)
             groups[groupKey] = groups[groupKey] or {}
             table.insert(groups[groupKey], { id = id, tx = tx })
         end
     end
 
-    local WINDOW_48H = 172800
     local removedCount = 0
 
     for _, entries in pairs(groups) do
         if #entries > 1 then
+            -- Deleted anchors first, then oldest first
             table.sort(entries, function(a, b)
+                local delA, delB = a.tx.deleted and 0 or 1, b.tx.deleted and 0 or 1
+                if delA ~= delB then return delA < delB end
                 local tsA = a.tx.timestamp or 0
                 local tsB = b.tx.timestamp or 0
                 if tsA ~= tsB then
@@ -1659,32 +1673,38 @@ function Ledger:CleanupDuplicates()
 
             local kept = {}
             for _, entry in ipairs(entries) do
-                local dupOf = nil
-                local entryOfficer = VM:NormalizeName(entry.tx.officer or "")
-                for _, k in ipairs(kept) do
-                    local keptOfficer = VM:NormalizeName(k.tx.officer or "")
-                    local timeDiff = math.abs((entry.tx.timestamp or 0) - (k.tx.timestamp or 0))
-                    -- Each kept entry absorbs at most one copy per other scanner
-                    if timeDiff <= WINDOW_48H and entryOfficer ~= keptOfficer and not k.absorbed[entryOfficer] then
-                        dupOf = k
-                        break
+                -- A copy of one log line comes from a different client (one client never imports a
+                -- line twice), within an hour for log imports; each kept entry absorbs at most one
+                -- copy per client, the closest in time.
+                local dupOf, bestGap = nil, nil
+                local entryScanner = VM:TxScannerKey(entry.tx)
+                if not entry.tx.deleted then
+                    for _, k in ipairs(kept) do
+                        local gap = math.abs((entry.tx.timestamp or 0) - (k.tx.timestamp or 0))
+                        if k.scanner ~= entryScanner and not k.absorbed[entryScanner]
+                            and gap <= VM:LogCopyTolerance(entry.tx, k.tx) and (not bestGap or gap < bestGap) then
+                            dupOf, bestGap = k, gap
+                        end
                     end
                 end
 
                 if dupOf then
-                    dupOf.absorbed[entryOfficer] = true
+                    dupOf.absorbed[entryScanner] = true
                     entry.tx.deleted = true
                     entry.tx.dupOf = dupOf.id
                     removedCount = removedCount + 1
                 else
-                    table.insert(kept, { id = entry.id, tx = entry.tx, absorbed = {} })
+                    -- Start from the copies sync already merged into this entry (Comms TX handler)
+                    local absorbed = {}
+                    for k, v in pairs(entry.tx.absorbed or {}) do absorbed[k] = v end
+                    table.insert(kept, { id = entry.id, tx = entry.tx, absorbed = absorbed, scanner = entryScanner })
                 end
             end
         end
     end
 
-    if removedCount > 0 then
-        VM:LogDebug(string.format("Ledger:CleanupDuplicates tombstoned %d cross-client duplicates.", removedCount))
+    if removedCount > 0 or restored > 0 then
+        VM:LogDebug(string.format("Ledger:CleanupDuplicates tombstoned %d cross-client duplicates (%d re-checked).", removedCount, restored))
         if VM.UI and VM.UI.RefreshAll then
             VM.UI:RefreshAll()
         end

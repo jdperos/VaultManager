@@ -1391,65 +1391,49 @@ function Comms:OnMessageReceived(msg, sender)
         }
         local existing = VM.db.ledger[tx.id]
 
-        -- Deduplicate automatic bank-log transactions across clients that generated different IDs
-        if not existing and not PROTECTED_TX_SOURCES[source or ""] then
-            local txAction = VM:NormalizeAction(tx.type)
-            local txActor = VM:CanonicalActor(tx.rawSender or tx.player)
-            local WINDOW_48H = 172800
-            -- Only an entry recorded by a different scanner can be a copy of this one: a scanner never
-            -- imports the same log line twice, so its identical entries (e.g. four 20x Silk Cloth
-            -- withdrawals) are separate log lines. Same rule as Ledger:CleanupDuplicates.
-            local txScanner = VM:NormalizeName(tx.officer or "")
-            local function OtherScanner(exTx)
-                return VM:NormalizeName(exTx.officer or "") ~= txScanner
+        -- A copy merged earlier keeps mapping to the same entry when it is sent again
+        local aliases = VM.db.txAliases
+        if not existing and aliases and aliases[txId] then
+            existing = VM.db.ledger[aliases[txId]]
+            if existing then
+                tx.id = existing.id
+            else
+                aliases[txId] = nil
             end
+        end
 
-            if isGold then
-                local txCopper = (tx.unitPriceAtTime or 0) * (tx.count or 1)
-                -- Tombstones are valid matches too: a peer's re-import of a deleted bank-log line maps onto it
-                for _, exTx in pairs(VM.db.ledger) do
-                    if not exTx.dupOf and not PROTECTED_TX_SOURCES[exTx.source or ""] then
-                        local exIsGold = (exTx.itemID == 0 or exTx.itemLink == "GOLD" or exTx.source == "BANK_MONEY_LOG" or (exTx.itemName and (exTx.itemName:find("Gold Deposit") or exTx.itemName:find("Gold Withdrawal"))))
-                        if exIsGold then
-                            local exAction = VM:NormalizeAction(exTx.type)
-                            local exActor = VM:CanonicalActor(exTx.rawSender or exTx.player)
-                            local exCopper = (exTx.unitPriceAtTime or 0) * (exTx.count or 1)
-                            if txAction == exAction and txActor == exActor and txCopper == exCopper and OtherScanner(exTx) then
-                                if math.abs((exTx.timestamp or 0) - (tx.timestamp or 0)) <= WINDOW_48H then
-                                    existing = exTx
-                                    tx.id = exTx.id
-                                    if (exTx.timestamp or 0) > 0 and ((tx.timestamp or 0) == 0 or exTx.timestamp < tx.timestamp) then
-                                        tx.timestamp = exTx.timestamp
-                                    end
-                                    break
-                                end
-                            end
-                        end
+        -- Two clients that import the same bank log line create two ids. Map a copy onto the
+        -- existing entry for that line: same match key, recorded by a different client (one client
+        -- never imports a line twice, so its identical entries are separate lines, e.g. four
+        -- 20x Silk Cloth withdrawals), stamped within an hour for log imports (VM:LogCopyTolerance),
+        -- and each existing entry absorbs at most one copy per client (closest in time wins).
+        -- Tombstones are valid matches too: a peer's re-import of a deleted line maps onto it.
+        if not existing and not PROTECTED_TX_SOURCES[source or ""] then
+            local txKey = VM:GetTxMatchKey(tx)
+            local txScanner = VM:TxScannerKey(tx)
+            local txAction = VM:NormalizeAction(tx.type)
+            local best, bestGap = nil, nil
+            for _, exTx in pairs(VM.db.ledger) do
+                if not exTx.dupOf and not PROTECTED_TX_SOURCES[exTx.source or ""]
+                    and VM:NormalizeAction(exTx.type) == txAction
+                    and not (exTx.absorbed and exTx.absorbed[txScanner])
+                    and VM:TxScannerKey(exTx) ~= txScanner
+                    and VM:GetTxMatchKey(exTx) == txKey then
+                    local gap = math.abs((exTx.timestamp or 0) - (tx.timestamp or 0))
+                    if gap <= VM:LogCopyTolerance(exTx, tx) and (not bestGap or gap < bestGap) then
+                        best, bestGap = exTx, gap
                     end
                 end
-            else
-                local txItemKey = VM:NormalizeItemKey(tx.itemID, tx.itemLink, tx.itemName)
-                local txCount = tonumber(tx.count or 1)
-                for _, exTx in pairs(VM.db.ledger) do
-                    if not exTx.dupOf and not PROTECTED_TX_SOURCES[exTx.source or ""] then
-                        local exIsGold = (exTx.itemID == 0 or exTx.itemLink == "GOLD" or exTx.source == "BANK_MONEY_LOG")
-                        if not exIsGold then
-                            local exAction = VM:NormalizeAction(exTx.type)
-                            local exActor = VM:CanonicalActor(exTx.rawSender or exTx.player)
-                            local exItemKey = VM:NormalizeItemKey(exTx.itemID, exTx.itemLink, exTx.itemName)
-                            local exCount = tonumber(exTx.count or 1)
-                            if txAction == exAction and txActor == exActor and txItemKey == exItemKey and txCount == exCount and OtherScanner(exTx) then
-                                if math.abs((exTx.timestamp or 0) - (tx.timestamp or 0)) <= WINDOW_48H then
-                                    existing = exTx
-                                    tx.id = exTx.id
-                                    if (exTx.timestamp or 0) > 0 and ((tx.timestamp or 0) == 0 or exTx.timestamp < tx.timestamp) then
-                                        tx.timestamp = exTx.timestamp
-                                    end
-                                    break
-                                end
-                            end
-                        end
-                    end
+            end
+            if best then
+                existing = best
+                tx.id = best.id
+                best.absorbed = best.absorbed or {}
+                best.absorbed[txScanner] = true
+                VM.db.txAliases = VM.db.txAliases or {}
+                VM.db.txAliases[txId] = best.id
+                if (best.timestamp or 0) > 0 and ((tx.timestamp or 0) == 0 or best.timestamp < tx.timestamp) then
+                    tx.timestamp = best.timestamp
                 end
             end
         end
@@ -1480,6 +1464,8 @@ function Comms:OnMessageReceived(msg, sender)
             return
         end
         if tx.id ~= "" and (not existing or tx.updatedAt > (existing.updatedAt or existing.timestamp or 0)) then
+            -- Local bookkeeping of merged copies survives the update
+            if existing and existing.absorbed then tx.absorbed = existing.absorbed end
             VM.db.ledger[tx.id] = tx
             if VM.Ledger and VM.Ledger.InvalidateRequestIndex then VM.Ledger:InvalidateRequestIndex() end
             MarkDataReceived()

@@ -507,6 +507,68 @@ function VM:GetTxMatchKey(tx)
     end
 end
 
+--------------------------------------------------------------------------------
+-- Bank log line identity
+-- Guild Bank log lines carry no id, only "N whole hours ago". Every client stamps a line with
+-- now - N hours, which lies within the hour after the real time, so two clients' stamps for one
+-- line are less than an hour apart. Lines further apart are different lines, even when they are
+-- otherwise identical (e.g. four 20x Silk Cloth withdrawals an hour apart).
+--------------------------------------------------------------------------------
+
+-- Entries only the bank scanner creates, stamped with the log line's own time
+VM.LOG_TIMED_SOURCES = { BANK_LOG = true, FFA_SCAN = true, BANK_MONEY_LOG = true, TRANSFER = true }
+VM.LOG_LINE_TOLERANCE = 3900          -- one hour plus a little clock skew
+VM.LOG_LINE_TOLERANCE_OLD = 4 * 86400 -- month/year ages are approximations of a few days
+VM.LOG_COPY_WINDOW_UNTIMED = 172800   -- other entry types keep the older 48h window
+
+-- How far apart two clients' timestamps for the same log line can be
+function VM:LogLineTolerance(ts, now)
+    now = now or (GetServerTime and GetServerTime()) or time()
+    local age = now - (tonumber(ts) or now)
+    if age >= 25 * 86400 then return VM.LOG_LINE_TOLERANCE_OLD end
+    return VM.LOG_LINE_TOLERANCE
+end
+
+-- Window for treating two Ledger entries as copies of one bank log line
+function VM:LogCopyTolerance(a, b)
+    if VM.LOG_TIMED_SOURCES[a.source or ""] and VM.LOG_TIMED_SOURCES[b.source or ""] then
+        return self:LogLineTolerance(math.min(a.timestamp or 0, b.timestamp or 0))
+    end
+    return VM.LOG_COPY_WINDOW_UNTIMED
+end
+
+-- Random id of this addon installation (per computer and WoW account), kept across sessions
+function VM:GetInstallId()
+    if self.installId then return self.installId end
+    if type(VaultManagerDB) ~= "table" then return "0000" end
+    local id = VaultManagerDB.installId
+    if type(id) ~= "string" or not id:match("^%w%w%w%w$") then
+        local chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+        local t = {}
+        for i = 1, 4 do
+            local n = math.random(1, 36)
+            t[i] = chars:sub(n, n)
+        end
+        id = table.concat(t)
+        VaultManagerDB.installId = id
+    end
+    self.installId = id
+    return id
+end
+
+-- Id for an entry imported from the bank log; the suffix names the installation that imported it
+function VM:NewLogTxId(prefix)
+    return string.format("%s_%d_%d_i%s", prefix, time(), math.random(1000, 99999), self:GetInstallId())
+end
+
+-- Which client recorded an entry: the installation from the id, else (older ids) the character.
+-- One client never imports the same log line twice, so its identical entries are separate lines.
+function VM:TxScannerKey(tx)
+    local inst = tx and type(tx.id) == "string" and tx.id:match("_i(%w%w%w%w)$")
+    if inst then return "I:" .. inst end
+    return "N:" .. self:NormalizeName(tx and tx.officer or "")
+end
+
 function VM:GetPlayerName()
     return self:NormalizeName(UnitName("player"))
 end
@@ -743,6 +805,7 @@ function VM:WipeGuildData()
     self.db.vault = self.db.inventory
     self.db.scanMetadata = self.db.inventory
     self.db.ledger = {}
+    self.db.txAliases = {}
     self.db.processedBankLogs = {}
     self.db.requests = {}
     self.db.fulfillments = self.db.requests

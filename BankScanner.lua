@@ -237,6 +237,87 @@ local function BuildAccountedOfficerGoldPool(now)
     return pool
 end
 
+-- Ledger entries that can account for visible log lines, per match key (GOLD:... or ITEM:...).
+-- timedByKey: timestamps of entries imported from the log (stamped with the line's own time), matched
+-- one-to-one within an hour. otherCountByKey: other entries (requests, manual entries, ...) whose
+-- timestamp is not the line's time, counted within the older 72h window.
+local function CollectLedgerCoverage(goldScan, minLogTs, maxLogTs, now)
+    local timedByKey, otherCountByKey = {}, {}
+    local WINDOW_72H = 259200
+    for _, exTx in pairs(VM.db and VM.db.ledger or {}) do
+        -- Tombstones of bank-log sourced entries still "consume" their log line, so an officer-deleted
+        -- entry is never re-imported
+        local countable = exTx and exTx.timestamp and exTx.type ~= "SUMMARY"
+            and (not exTx.deleted or (AUTO_LOG_SOURCES[exTx.source or ""] and not exTx.dupOf))
+        if countable and goldScan then
+            countable = exTx.source ~= "TAB_PURCHASE" and not PAYMENT_SOURCES[exTx.source or ""]
+        end
+        if countable then
+            local key = VM:GetTxMatchKey(exTx)
+            if (key:sub(1, 5) == "GOLD:") == goldScan then
+                local ts = exTx.timestamp
+                if VM.LOG_TIMED_SOURCES[exTx.source or ""] then
+                    if not minLogTs or (ts >= minLogTs - VM.LOG_LINE_TOLERANCE_OLD and ts <= maxLogTs + VM.LOG_LINE_TOLERANCE_OLD) then
+                        local list = timedByKey[key]
+                        if not list then list = {}; timedByKey[key] = list end
+                        list[#list + 1] = ts
+                    end
+                else
+                    local inWindow = math.abs(now - ts) <= WINDOW_72H
+                    if not inWindow and minLogTs and maxLogTs and ts >= minLogTs - WINDOW_72H and ts <= maxLogTs + WINDOW_72H then
+                        inWindow = true
+                    end
+                    if inWindow then
+                        otherCountByKey[key] = (otherCountByKey[key] or 0) + 1
+                    end
+                end
+            end
+        end
+    end
+    return timedByKey, otherCountByKey
+end
+
+-- Sets line.covered on every visible log line that is already in the Ledger.
+-- A line matches one log-imported entry of the same key stamped within an hour of it (each entry
+-- matches one line, earliest first). Lines further apart are different lines, so identical
+-- transactions at different times are all recorded. Remaining lines are then covered, oldest
+-- first, by the count of other entries of that key (requests, manual entries).
+local function MarkCoveredLogLines(lines, timedByKey, otherCountByKey, now)
+    local byKey = {}
+    for _, line in ipairs(lines) do
+        local list = byKey[line.matchKey]
+        if not list then list = {}; byKey[line.matchKey] = list end
+        list[#list + 1] = line
+    end
+    for key, list in pairs(byKey) do
+        table.sort(list, function(a, b)
+            if a.computedTimestamp ~= b.computedTimestamp then return a.computedTimestamp < b.computedTimestamp end
+            return a.seq < b.seq
+        end)
+        local timed = timedByKey[key] or {}
+        table.sort(timed)
+        local used = {}
+        for _, line in ipairs(list) do
+            local tol = VM:LogLineTolerance(line.computedTimestamp, now)
+            for j = 1, #timed do
+                if not used[j] and math.abs(timed[j] - line.computedTimestamp) <= tol then
+                    used[j] = true
+                    line.covered = true
+                    break
+                end
+            end
+        end
+        local other = otherCountByKey[key] or 0
+        for _, line in ipairs(list) do
+            if other <= 0 then break end
+            if not line.covered then
+                line.covered = true
+                other = other - 1
+            end
+        end
+    end
+end
+
 local function ConsumeAccountedOfficerGold(pool, actor, copper)
     for _, entry in ipairs(pool) do
         if not entry.used and entry.amount == copper and IsSameActor(entry.actor, actor) then
@@ -1119,7 +1200,6 @@ function Scanner:ScanLogs()
     local numTabs = GB_API.GetNumTabs()
     local addedCount = 0
     local bankLogEntries = {}
-    local snapshotCounts = {}
     local minLogTs, maxLogTs = nil, nil
     local now = (GetServerTime and GetServerTime()) or time()
     local isOfficer = VM:IsOfficer()
@@ -1167,7 +1247,6 @@ function Scanner:ScanLogs()
                 local txDir = isDeposit and "IN" or "OUT"
                 local itemKey = VM:NormalizeItemKey(itemID, cleanLink, extractedName)
                 local matchKey = string.format("ITEM:%s:%s:%s:%d", txDir, normName, itemKey, count)
-                snapshotCounts[matchKey] = (snapshotCounts[matchKey] or 0) + 1
 
                 table.insert(bankLogEntries, {
                     tab = tab,
@@ -1182,51 +1261,21 @@ function Scanner:ScanLogs()
                     count = count,
                     computedTimestamp = computedTimestamp,
                     matchKey = matchKey,
-                    occIndex = snapshotCounts[matchKey],
+                    seq = #bankLogEntries + 1,
                     isFFA = isFFA
                 })
             end
         end
     end
 
-    local WINDOW_72H = 259200 -- 72-hour rolling deduplication window
-    local existingCounts = {}
-
-    if VM.db and VM.db.ledger then
-        for _, exTx in pairs(VM.db.ledger) do
-            -- Tombstones of bank-log sourced entries still "consume" their log occurrence, so an
-            -- officer-deleted entry is never re-imported from the 72h bank log window.
-            local countable = exTx and exTx.timestamp and (not exTx.deleted or (AUTO_LOG_SOURCES[exTx.source or ""] and not exTx.dupOf))
-            if countable then
-                local isGold = (exTx.itemID == 0 or exTx.itemLink == "GOLD" or exTx.source == "BANK_MONEY_LOG" or exTx.source == "MANUAL_GOLD" or (exTx.itemName and (exTx.itemName:find("Gold Deposit") or exTx.itemName:find("Gold Withdrawal"))))
-                if not isGold then
-                    local exDir = VM:NormalizeAction(exTx.type)
-                    local exActor = VM:CanonicalActor(exTx.rawSender or exTx.player)
-                    local exItemKey = VM:NormalizeItemKey(exTx.itemID, exTx.itemLink, exTx.itemName)
-                    local exCount = tonumber(exTx.count or 1)
-                    local exKey = string.format("ITEM:%s:%s:%s:%d", exDir, exActor, exItemKey, exCount)
-
-                    local inWindow = (math.abs(now - exTx.timestamp) <= WINDOW_72H)
-                    if not inWindow and minLogTs and maxLogTs then
-                        if exTx.timestamp >= (minLogTs - WINDOW_72H) and exTx.timestamp <= (maxLogTs + WINDOW_72H) then
-                            inWindow = true
-                        end
-                    end
-
-                    if inWindow then
-                        existingCounts[exKey] = (existingCounts[exKey] or 0) + 1
-                    end
-                end
-            end
-        end
-    end
+    -- Which visible log lines are already in the Ledger (see MarkCoveredLogLines)
+    local timedByKey, otherCountByKey = CollectLedgerCoverage(false, minLogTs, maxLogTs, now)
+    MarkCoveredLogLines(bankLogEntries, timedByKey, otherCountByKey, now)
 
     for _, entry in ipairs(bankLogEntries) do
-        local existingM = existingCounts[entry.matchKey] or 0
-        if entry.occIndex > existingM then
+        if not entry.covered then
             if entry.isDeposit then
                 local depTx = VM.Ledger:RecordDeposit(entry.normName, entry.itemID, entry.cleanLink, entry.count, "BANK_LOG", entry.computedTimestamp, entry.tab, entry.isFFA)
-                existingCounts[entry.matchKey] = existingM + 1
                 addedCount = addedCount + 1
             else
                 local matchedReq = nil
@@ -1284,14 +1333,12 @@ function Scanner:ScanLogs()
                         completedAt = entry.computedTimestamp,
                         method = "BANK"
                     })
-                    existingCounts[entry.matchKey] = existingM + 1
                     addedCount = addedCount + 1
                 elseif ConsumeAccountedOfficerItem(officerItemPool, entry.normName, entry.itemKey, entry.count) then
                     -- Already accounted for by an officer's PREPARED or FULFILLED request
-                    existingCounts[entry.matchKey] = existingM + 1
                 elseif entry.isFFA then
                     local tx = {
-                        id = string.format("OUT_FFA_%d_%d", time(), math.random(1000, 9999)),
+                        id = VM:NewLogTxId("OUT_FFA"),
                         type = "OUT",
                         player = entry.normName,
                         rawSender = entry.normName,
@@ -1315,13 +1362,12 @@ function Scanner:ScanLogs()
                     }
                     VM.db.ledger[tx.id] = tx
                     VM.Comms:BroadcastTransaction(tx)
-                    existingCounts[entry.matchKey] = existingM + 1
                     addedCount = addedCount + 1
                 else
                     -- Direct withdrawal from non-FFA tab without an approved request:
                     -- booked at 100% AH value on actor (zero GUILD subsidy) so withdraw + redeposit nets to 0g.
                     local tx = {
-                        id = string.format("OUT_DIR_%d_%d", time(), math.random(1000, 9999)),
+                        id = VM:NewLogTxId("OUT_DIR"),
                         type = "OUT",
                         player = entry.normName,
                         rawSender = entry.normName,
@@ -1345,7 +1391,6 @@ function Scanner:ScanLogs()
                     }
                     VM.db.ledger[tx.id] = tx
                     VM.Comms:BroadcastTransaction(tx)
-                    existingCounts[entry.matchKey] = existingM + 1
                     addedCount = addedCount + 1
                 end
             end
@@ -1376,7 +1421,6 @@ function Scanner:ScanMoneyLogs()
     local numMoneyTx = GB_API.GetNumMoneyTransactions()
     local addedCount = 0
     local moneyLogEntries = {}
-    local snapshotCounts = {}
     local minLogTs, maxLogTs = nil, nil
     local now = (GetServerTime and GetServerTime()) or time()
     local isOfficer = VM:IsOfficer()
@@ -1425,7 +1469,6 @@ function Scanner:ScanMoneyLogs()
                         if not maxLogTs or computedTimestamp > maxLogTs then maxLogTs = computedTimestamp end
 
                         local matchKey = string.format("GOLD:%s:%s:%d", txDir, normName, copper)
-                        snapshotCounts[matchKey] = (snapshotCounts[matchKey] or 0) + 1
 
                         table.insert(moneyLogEntries, {
                             index = i,
@@ -1436,7 +1479,7 @@ function Scanner:ScanMoneyLogs()
                             copper = copper,
                             computedTimestamp = computedTimestamp,
                             matchKey = matchKey,
-                            occIndex = snapshotCounts[matchKey]
+                            seq = #moneyLogEntries + 1
                         })
                     end
                 end
@@ -1444,40 +1487,12 @@ function Scanner:ScanMoneyLogs()
         end
     end
 
-    local WINDOW_72H = 259200 -- 72-hour rolling deduplication window
-    local existingGoldCounts = {}
-
-    if VM.db and VM.db.ledger then
-        for _, exTx in pairs(VM.db.ledger) do
-            local countable = exTx and exTx.timestamp and exTx.source ~= "TAB_PURCHASE"
-                and not PAYMENT_SOURCES[exTx.source or ""]
-                and (not exTx.deleted or (AUTO_LOG_SOURCES[exTx.source or ""] and not exTx.dupOf))
-            if countable then
-                local isGold = (exTx.itemID == 0 or exTx.itemLink == "GOLD" or exTx.source == "BANK_MONEY_LOG" or exTx.source == "MANUAL_GOLD" or exTx.source == "GOLD_REQUEST" or exTx.source == "WRITE_OFF" or (exTx.itemName and (exTx.itemName:find("Gold Deposit") or exTx.itemName:find("Gold Withdrawal"))))
-                if isGold then
-                    local exDir = VM:NormalizeAction(exTx.type)
-                    local exActor = VM:CanonicalActor(exTx.rawSender or exTx.player)
-                    local exCopper = (exTx.unitPriceAtTime or 0) * (exTx.count or 1)
-                    local exKey = string.format("GOLD:%s:%s:%d", exDir, exActor, exCopper)
-
-                    local inWindow = (math.abs(now - exTx.timestamp) <= WINDOW_72H)
-                    if not inWindow and minLogTs and maxLogTs then
-                        if exTx.timestamp >= (minLogTs - WINDOW_72H) and exTx.timestamp <= (maxLogTs + WINDOW_72H) then
-                            inWindow = true
-                        end
-                    end
-
-                    if inWindow then
-                        existingGoldCounts[exKey] = (existingGoldCounts[exKey] or 0) + 1
-                    end
-                end
-            end
-        end
-    end
+    -- Which visible log lines are already in the Ledger (see MarkCoveredLogLines)
+    local timedByKey, otherCountByKey = CollectLedgerCoverage(true, minLogTs, maxLogTs, now)
+    MarkCoveredLogLines(moneyLogEntries, timedByKey, otherCountByKey, now)
 
     for _, entry in ipairs(moneyLogEntries) do
-        local existingM = existingGoldCounts[entry.matchKey] or 0
-        if entry.occIndex > existingM then
+        if not entry.covered then
             if entry.isDeposit then
                 -- Member CoD/Trade payments were already credited to the member at delivery.
                 -- The officer's later deposit of that gold is a TRANSFER (not a personal donation).
@@ -1503,7 +1518,6 @@ function Scanner:ScanMoneyLogs()
                     VM:Print(string.format("Gold deposit of %s recorded. Use 'Reassign' in the Ledger if this was paid by another member.",
                         VM:FormatMoney(entry.copper)))
                 end
-                existingGoldCounts[entry.matchKey] = existingM + 1
                 addedCount = addedCount + 1
             else
                 local matchedGoldReq = nil
@@ -1530,18 +1544,15 @@ function Scanner:ScanMoneyLogs()
                         completedAt = entry.computedTimestamp,
                         method = "BANK"
                     })
-                    existingGoldCounts[entry.matchKey] = existingM + 1
                     addedCount = addedCount + 1
                 elseif ConsumeAccountedOfficerGold(officerGoldPool, entry.normName, entry.copper) then
                     -- Already accounted for by an officer's PREPARED or FULFILLED gold request
-                    existingGoldCounts[entry.matchKey] = existingM + 1
                 else
                     local tx = VM.Ledger:RecordGoldWithdrawal(entry.normName, entry.copper, "BANK_MONEY_LOG", entry.computedTimestamp, entry.normName, entry.normName)
                     if tx then
                         tx.isFFA = false
                         tx.timestamp = entry.computedTimestamp
                     end
-                    existingGoldCounts[entry.matchKey] = existingM + 1
                     addedCount = addedCount + 1
                 end
             end
